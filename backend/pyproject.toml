@@ -1,0 +1,16 @@
+[project]
+name = "buildboard-backend"
+version = "0.1.0"
+description = "BuildBoard PC builds community Django REST API backend"
+authors = [
+    { name = "KuraskinAleksandr", email = "kuraskin0205@gmail.com" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "django>=6.1.4",
+    "django-cors-headers>=4.9.0",
+    "djangorestframework>=3.18.3",
+    "gunicorn>=27.0.1",
+    "python-dotenv>=1.2.4",
+    "whitenoise>=6.12.0",
+]
