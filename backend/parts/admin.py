@@ -1,0 +1,12 @@
+"""Admin configuration for the parts app."""
+
+from django.contrib import admin
+
+from .models import Part, PartOffer, PartReview, PriceHistory, Reflink, Retailer
+
+admin.site.register(Retailer)
+admin.site.register(Part)
+admin.site.register(PartOffer)
+admin.site.register(PriceHistory)
+admin.site.register(Reflink)
+admin.site.register(PartReview)
