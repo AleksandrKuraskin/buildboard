@@ -1,0 +1,104 @@
+"""Views for forum categories, threads, and replies."""
+
+from django.db.models import Count, F, Q
+from rest_framework import permissions, status, viewsets
+from rest_framework.decorators import action
+from rest_framework.response import Response
+
+from core.permissions import IsAuthorOrReadOnly, IsNotBanned
+from notifications.services import notify_user
+
+from .models import ForumCategory, Thread
+from .serializers import (
+    ForumCategorySerializer,
+    PostSerializer,
+    ThreadDetailSerializer,
+    ThreadListSerializer,
+)
+
+
+class ForumCategoryViewSet(viewsets.ReadOnlyModelViewSet):
+    """List forum categories."""
+
+    serializer_class = ForumCategorySerializer
+    permission_classes = [permissions.AllowAny]
+    lookup_field = "slug"
+
+    def get_queryset(self):
+        return ForumCategory.objects.annotate(
+            threads_count=Count("threads", filter=Q(threads__is_deleted=False))
+        )
+
+
+class ThreadViewSet(viewsets.ModelViewSet):
+    """Create, browse, update, and reply to forum threads."""
+
+    lookup_field = "slug"
+    permission_classes = [
+        permissions.IsAuthenticatedOrReadOnly,
+        IsNotBanned,
+        IsAuthorOrReadOnly,
+    ]
+
+    def get_serializer_class(self):
+        if self.action == "list":
+            return ThreadListSerializer
+        return ThreadDetailSerializer
+
+    def get_queryset(self):
+        qs = (
+            Thread.objects.filter(is_deleted=False)
+            .select_related("author", "category")
+            .annotate(
+                posts_count=Count("posts", filter=Q(posts__is_deleted=False), distinct=True)
+            )
+        )
+        category = self.request.query_params.get("category")
+        search = self.request.query_params.get("search")
+        if category:
+            qs = qs.filter(category__slug=category)
+        if search:
+            qs = qs.filter(Q(title__icontains=search) | Q(content__icontains=search))
+        return qs
+
+    def retrieve(self, request, *args, **kwargs):
+        instance = self.get_object()
+        Thread.objects.filter(pk=instance.pk).update(views_count=F("views_count") + 1)
+        instance.refresh_from_db(fields=["views_count"])
+        return Response(self.get_serializer(instance).data)
+
+    def perform_create(self, serializer):
+        thread = serializer.save(author=self.request.user)
+        self.request.user.award_xp(20, f"Created thread: {thread.title}")
+
+    @action(
+        detail=True,
+        methods=["get", "post"],
+        permission_classes=[permissions.IsAuthenticatedOrReadOnly, IsNotBanned],
+    )
+    def posts(self, request, slug=None):
+        """List or add replies to a thread."""
+        thread = self.get_object()
+        if request.method == "GET":
+            replies = thread.posts.filter(is_deleted=False).select_related("author")
+            return Response(PostSerializer(replies, many=True).data)
+
+        if thread.is_locked and not request.user.is_staff:
+            return Response(
+                {"detail": "This thread is locked."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        serializer = PostSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        post = serializer.save(thread=thread, author=request.user)
+        request.user.award_xp(10, f"Replied in thread: {thread.title}")
+        if thread.author != request.user:
+            notify_user(
+                recipient=thread.author,
+                notification_type="new_comment",
+                title=f"New reply in {thread.title}",
+                message=f"{request.user.username} replied to your thread.",
+                link=f"/forum/{thread.slug}",
+            )
+        return Response(PostSerializer(post).data, status=status.HTTP_201_CREATED)
