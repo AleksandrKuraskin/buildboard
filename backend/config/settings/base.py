@@ -40,9 +40,19 @@ THIRD_PARTY_APPS = [
 
 LOCAL_APPS = [
     "core",
+    "accounts",
+    "parts",
+    "builds",
+    "forum",
+    "moderation",
+    "notifications",
+    "calculator",
+    "agents",
 ]
 
 INSTALLED_APPS = DJANGO_APPS + THIRD_PARTY_APPS + LOCAL_APPS
+
+AUTH_USER_MODEL = "accounts.User"
 
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
