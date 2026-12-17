@@ -1,24 +1,29 @@
-"""Autonomous agents implementing the background & AI workflows defined in vision.md."""
+"""Tool-calling AI agents implementing the autonomous workflows defined in vision.md."""
 
 from __future__ import annotations
 
-import re
+import json
 from abc import ABC, abstractmethod
 from decimal import Decimal
+from typing import Any, Callable
 from urllib.parse import quote_plus
 
+from django.contrib.auth import get_user_model
 from django.contrib.contenttypes.models import ContentType
 from django.utils import timezone
 
+from accounts.models import BanType
 from builds.models import Build, BuildComment
-from calculator.services import propose_optimal_build
 from forum.models import Post, Thread
 from moderation.models import ContentFlag
-from moderation.services import set_content_deleted
+from moderation.services import ban_user, set_content_deleted
 from notifications.services import notify_user
-from parts.models import PartOffer, PriceHistory, Reflink, Retailer
+from parts.models import Part, PartOffer, PriceHistory, Reflink, Retailer
 
+from .llm import LLMClient
 from .models import AgentRun
+
+User = get_user_model()
 
 POLISH_RETAILERS = [
     ("x-kom", "x-kom", "https://www.x-kom.pl"),
@@ -29,10 +34,96 @@ POLISH_RETAILERS = [
 ]
 
 
+def _tool_schema(name: str, description: str, properties: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
+    """Build an OpenAI-compatible function tool schema."""
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {
+                "type": "object",
+                "properties": properties,
+                "required": required or [],
+            },
+        },
+    }
+
+
+def _parse_json_content(content: str) -> dict[str, Any]:
+    """Extract a JSON object from an LLM text response (handling optional markdown fences)."""
+    cleaned = content.strip()
+    if cleaned.startswith("```"):
+        lines = cleaned.splitlines()
+        cleaned = "\n".join(lines[1:-1] if lines[-1].strip().startswith("```") else lines[1:]).strip()
+    return json.loads(cleaned)
+
+
 class BaseAgent(ABC):
-    """Base class for all BuildBoard agents with standardized run logging."""
+    """Base AI agent with integrated LLM tool-calling loop and AgentRun audit logging."""
 
     agent_name: str
+    system_prompt: str = "You are an autonomous BuildBoard AI agent."
+    max_steps: int = 8
+    temperature: float = 0.2
+
+    def __init__(self, llm_client: LLMClient | None = None):
+        self.llm = llm_client or LLMClient()
+
+    def get_tools(self) -> dict[str, tuple[dict[str, Any], Callable[..., Any]]]:
+        """Return mapping of tool_name -> (tool_schema, callable_handler)."""
+        return {}
+
+    def run_agent_loop(
+        self,
+        user_prompt: str,
+        *,
+        json_mode: bool = False,
+    ) -> tuple[str, list[dict[str, Any]]]:
+        """Run the LLM with this agent's tools until it produces a final response."""
+        tools_map = self.get_tools()
+        tool_schemas = [schema for schema, _ in tools_map.values()] or None
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": self.system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+        trace: list[dict[str, Any]] = []
+
+        for _ in range(self.max_steps):
+            assistant_msg = self.llm.chat(
+                messages=messages,
+                tools=tool_schemas,
+                temperature=self.temperature,
+                json_mode=json_mode and not tool_schemas,
+            )
+            messages.append(assistant_msg)
+            tool_calls = assistant_msg.get("tool_calls") or []
+            if not tool_calls:
+                return assistant_msg.get("content") or "", trace
+
+            for tc in tool_calls:
+                fn = tc.get("function", {})
+                fn_name = fn.get("name", "")
+                raw_args = fn.get("arguments", "{}")
+                args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
+                if fn_name not in tools_map:
+                    result: Any = {"error": f"Unknown tool '{fn_name}'."}
+                else:
+                    _, handler = tools_map[fn_name]
+                    try:
+                        result = handler(**args)
+                    except Exception as exc:
+                        result = {"error": str(exc)}
+                trace.append({"tool": fn_name, "args": args, "result": result})
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc.get("id", fn_name),
+                        "content": json.dumps(result, default=str),
+                    }
+                )
+
+        return "Max agent steps reached.", trace
 
     def run(self, **kwargs) -> AgentRun:
         run_log = AgentRun.objects.create(agent_name=self.agent_name, status=AgentRun.Status.RUNNING)
@@ -42,7 +133,7 @@ class BaseAgent(ABC):
             run_log.items_processed = items_processed
             run_log.summary = summary
             run_log.details = details
-        except Exception as exc:  # pragma: no cover - defensive logging
+        except Exception as exc:
             run_log.status = AgentRun.Status.FAILED
             run_log.summary = str(exc)
             run_log.details = {"error": repr(exc)}
@@ -58,135 +149,267 @@ class BaseAgent(ABC):
 
 
 class PartsFetchAgent(BaseAgent):
-    """Fetches/refreshes PC parts and prices from major Polish retailers."""
+    """AI agent that refreshes Polish retailer offers and enriches part summaries."""
 
     agent_name = AgentRun.AgentName.PARTS_FETCH
+    system_prompt = (
+        "You are BuildBoard's Parts Fetch AI Agent. Use your tools to ensure all major Polish "
+        "retailers exist, refresh active retailer offers and price history, and write concise "
+        "2-sentence buyer summaries for parts missing an ai_summary. When finished, reply with "
+        "a brief summary of what you updated."
+    )
 
-    def ensure_retailers(self) -> list[Retailer]:
-        retailers = []
+    def _tool_ensure_retailers(self) -> list[dict[str, str]]:
+        result = []
         for name, slug, base_url in POLISH_RETAILERS:
             retailer, _ = Retailer.objects.get_or_create(
                 slug=slug,
                 defaults={"name": name, "base_url": base_url, "is_active": True},
             )
-            retailers.append(retailer)
-        return retailers
+            result.append({"id": retailer.id, "name": retailer.name, "slug": retailer.slug})
+        return result
 
-    def execute(self, **kwargs) -> tuple[int, str, dict]:
-        retailers = self.ensure_retailers()
+    def _tool_refresh_offers(self) -> dict[str, Any]:
         now = timezone.now()
-        offers = PartOffer.objects.filter(retailer__is_active=True).select_related(
-            "part", "retailer"
-        )
-        updated_count = 0
+        offers = PartOffer.objects.filter(retailer__is_active=True).select_related("part", "retailer")
+        count = 0
         for offer in offers:
-            # Pluggable retailer scraper/API hook would fetch live price here.
             offer.last_fetched_at = now
             offer.save(update_fields=["last_fetched_at"])
             PriceHistory.objects.create(offer=offer, price_pln=offer.price_pln)
-            updated_count += 1
+            count += 1
+        return {"offers_refreshed": count}
 
-        summary = (
-            f"Verified {len(retailers)} Polish retailers and refreshed "
-            f"{updated_count} part offers."
+    def _tool_list_parts_without_summary(self, limit: int = 20) -> list[dict[str, Any]]:
+        parts = Part.objects.filter(ai_summary="")[: int(limit)]
+        return [
+            {
+                "part_id": p.id,
+                "name": p.name,
+                "manufacturer": p.manufacturer,
+                "category": p.category,
+                "benchmark_score": p.benchmark_score,
+                "tdp_watts": p.tdp_watts,
+                "specs": p.specs,
+            }
+            for p in parts
+        ]
+
+    def _tool_save_part_summary(self, part_id: int, summary: str) -> dict[str, Any]:
+        updated = Part.objects.filter(pk=int(part_id)).update(ai_summary=summary.strip())
+        return {"part_id": int(part_id), "updated": bool(updated)}
+
+    def get_tools(self) -> dict[str, tuple[dict[str, Any], Callable[..., Any]]]:
+        return {
+            "ensure_retailers": (
+                _tool_schema("ensure_retailers", "Ensure all supported Polish retailers exist in DB.", {}),
+                self._tool_ensure_retailers,
+            ),
+            "refresh_offers": (
+                _tool_schema("refresh_offers", "Refresh active retailer offers and snapshot price history.", {}),
+                self._tool_refresh_offers,
+            ),
+            "list_parts_without_summary": (
+                _tool_schema(
+                    "list_parts_without_summary",
+                    "List PC parts that do not yet have an AI summary.",
+                    {"limit": {"type": "integer"}},
+                ),
+                self._tool_list_parts_without_summary,
+            ),
+            "save_part_summary": (
+                _tool_schema(
+                    "save_part_summary",
+                    "Persist an AI-generated summary for a specific part.",
+                    {"part_id": {"type": "integer"}, "summary": {"type": "string"}},
+                    required=["part_id", "summary"],
+                ),
+                self._tool_save_part_summary,
+            ),
+        }
+
+    def execute(self, **kwargs) -> tuple[int, str, dict]:
+        summary, trace = self.run_agent_loop(
+            "Ensure Polish retailers are registered, refresh all active offers, and generate "
+            "AI summaries for parts missing one."
+        )
+        offers_refreshed = sum(
+            step["result"].get("offers_refreshed", 0)
+            for step in trace
+            if step["tool"] == "refresh_offers" and isinstance(step["result"], dict)
+        )
+        summaries_saved = sum(
+            1
+            for step in trace
+            if step["tool"] == "save_part_summary" and isinstance(step["result"], dict) and step["result"].get("updated")
         )
         return (
-            updated_count,
+            offers_refreshed + summaries_saved,
             summary,
-            {"retailers": [r.slug for r in retailers], "offers_refreshed": updated_count},
+            {
+                "offers_refreshed": offers_refreshed,
+                "ai_summaries_generated": summaries_saved,
+                "steps": len(trace),
+            },
         )
 
 
 class ReflinkAgent(BaseAgent):
-    """Generates referral links for new part offers and invalidates expired ones."""
+    """AI agent that creates, audits, and invalidates affiliate referral links."""
 
     agent_name = AgentRun.AgentName.REFLINK
     PROVIDER_BASE = "https://salesmasters.example/redirect?url="
+    system_prompt = (
+        "You are BuildBoard's Reflink AI Agent. Use your tools to inspect part offers missing "
+        "referral links, verify that each product_url legitimately belongs to the stated retailer "
+        "(setting is_valid=false if suspicious or malformed), create the reflinks, and invalidate "
+        "any expired reflinks."
+    )
 
     def generate_referral_url(self, product_url: str) -> str:
         return f"{self.PROVIDER_BASE}{quote_plus(product_url)}"
 
-    def execute(self, **kwargs) -> tuple[int, str, dict]:
+    def _tool_list_offers_without_reflinks(self, limit: int = 50) -> list[dict[str, Any]]:
+        offers = PartOffer.objects.filter(reflink__isnull=True).select_related("part", "retailer")[: int(limit)]
+        return [
+            {
+                "offer_id": o.id,
+                "part_name": o.part.name,
+                "retailer": o.retailer.name,
+                "retailer_base_url": o.retailer.base_url,
+                "product_url": o.product_url,
+            }
+            for o in offers
+        ]
+
+    def _tool_create_reflink(self, offer_id: int, is_valid: bool = True) -> dict[str, Any]:
+        offer = PartOffer.objects.get(pk=int(offer_id))
+        reflink, created = Reflink.objects.get_or_create(
+            offer=offer,
+            defaults={
+                "referral_url": self.generate_referral_url(offer.product_url),
+                "provider": "salesmasters",
+                "is_valid": bool(is_valid),
+                "last_verified_at": timezone.now(),
+            },
+        )
+        return {"reflink_id": reflink.id, "created": created, "is_valid": reflink.is_valid}
+
+    def _tool_invalidate_expired_reflinks(self) -> dict[str, Any]:
         now = timezone.now()
-        created_count = 0
-        invalidated_count = 0
+        count = Reflink.objects.filter(is_valid=True, expires_at__lt=now).update(
+            is_valid=False, last_verified_at=now
+        )
+        return {"invalidated": count}
 
-        offers_without_reflink = PartOffer.objects.filter(reflink__isnull=True)
-        for offer in offers_without_reflink:
-            Reflink.objects.create(
-                offer=offer,
-                referral_url=self.generate_referral_url(offer.product_url),
-                provider="salesmasters",
-                is_valid=True,
-                last_verified_at=now,
-            )
-            created_count += 1
+    def get_tools(self) -> dict[str, tuple[dict[str, Any], Callable[..., Any]]]:
+        return {
+            "list_offers_without_reflinks": (
+                _tool_schema(
+                    "list_offers_without_reflinks",
+                    "List retailer part offers that do not yet have a Reflink.",
+                    {"limit": {"type": "integer"}},
+                ),
+                self._tool_list_offers_without_reflinks,
+            ),
+            "create_reflink": (
+                _tool_schema(
+                    "create_reflink",
+                    "Generate and store a referral link for an offer after auditing its URL.",
+                    {"offer_id": {"type": "integer"}, "is_valid": {"type": "boolean"}},
+                    required=["offer_id"],
+                ),
+                self._tool_create_reflink,
+            ),
+            "invalidate_expired_reflinks": (
+                _tool_schema(
+                    "invalidate_expired_reflinks",
+                    "Mark all expired referral links as invalid.",
+                    {},
+                ),
+                self._tool_invalidate_expired_reflinks,
+            ),
+        }
 
-        expired_reflinks = Reflink.objects.filter(is_valid=True, expires_at__lt=now)
-        invalidated_count = expired_reflinks.update(is_valid=False, last_verified_at=now)
-
-        total = created_count + invalidated_count
-        summary = f"Created {created_count} reflinks; invalidated {invalidated_count} outdated links."
+    def execute(self, **kwargs) -> tuple[int, str, dict]:
+        summary, trace = self.run_agent_loop(
+            "Audit all offers missing reflinks, create their referral links, and invalidate any expired links."
+        )
+        created = sum(
+            1
+            for step in trace
+            if step["tool"] == "create_reflink" and isinstance(step["result"], dict) and step["result"].get("created")
+        )
+        invalidated = sum(
+            step["result"].get("invalidated", 0)
+            for step in trace
+            if step["tool"] == "invalidate_expired_reflinks" and isinstance(step["result"], dict)
+        )
         return (
-            total,
+            created + invalidated,
             summary,
-            {"created": created_count, "invalidated": invalidated_count},
+            {"created": created, "invalidated": invalidated, "steps": len(trace)},
         )
 
 
 class FiltrationAgent(BaseAgent):
-    """Scans user-generated content for disallowed topics/language and flags violations."""
+    """LLM-powered content filtration agent that checks new posts on the fly and in batch."""
 
     agent_name = AgentRun.AgentName.FILTRATION
-
-    # Baseline keyword patterns; replace or augment with an LLM classifier in production.
-    CATEGORY_PATTERNS: dict[str, list[str]] = {
-        ContentFlag.Category.VULGAR: [r"\b(fuck|shit|kurwa|chuj|pierdol)\b"],
-        ContentFlag.Category.ABUSIVE: [r"\b(idiot|moron|kill yourself|scum)\b"],
-        ContentFlag.Category.POLITICAL: [r"\b(election rigging|political party|vote for)\b"],
-        ContentFlag.Category.RELIGIOUS: [r"\b(convert to|religious war)\b"],
-        ContentFlag.Category.SPAM: [r"\b(free crypto|buy followers|casino bonus)\b"],
-    }
+    temperature = 0.0
+    VALID_CATEGORIES = {choice[0] for choice in ContentFlag.Category.choices}
+    system_prompt = (
+        "You are BuildBoard's AI Filtration Agent for a PC building community. "
+        "Evaluate user-generated content for violations: off_topic (completely unrelated to PCs/tech/community), "
+        "vulgar (aggressive or vulgar language), abusive (harassment/hate/threats), political, religious, "
+        "spam (scams/crypto/ads), or other. Be fair to normal PC hardware discussions and banter."
+    )
 
     def analyze_text(self, text: str) -> tuple[str, str, float] | None:
-        lowered = text.lower()
-        for category, patterns in self.CATEGORY_PATTERNS.items():
-            for pattern in patterns:
-                match = re.search(pattern, lowered)
-                if match:
-                    return (
-                        category,
-                        f"Matched disallowed pattern '{match.group(0)}' ({category}).",
-                        0.85,
-                    )
-        return None
+        """Ask the LLM to classify a single piece of content on the fly."""
+        if not text or not text.strip():
+            return None
 
-    def _scan_queryset(self, qs, text_extractor) -> tuple[int, int]:
-        scanned = 0
-        flagged = 0
-        for obj in qs:
-            scanned += 1
-            result = self.analyze_text(text_extractor(obj))
-            if result is None:
-                continue
-            category, reason, confidence = result
-            ct = ContentType.objects.get_for_model(obj)
-            _, created = ContentFlag.objects.get_or_create(
-                content_type=ct,
-                object_id=obj.pk,
-                status=ContentFlag.Status.PENDING,
-                defaults={
-                    "category": category,
-                    "reason": reason,
-                    "confidence_score": confidence,
-                    "flagged_by_agent": True,
-                },
-            )
-            if created:
-                obj.is_flagged = True
-                obj.save(update_fields=["is_flagged"])
-                flagged += 1
-        return scanned, flagged
+        prompt = (
+            "Analyze the following BuildBoard user content and return strictly JSON: "
+            '{"flagged": true/false, "category": "off_topic|vulgar|abusive|political|religious|spam|other", '
+            '"reason": "short explanation", "confidence": 0.0-1.0}.\n\n'
+            f"Content:\n{text[:4000]}"
+        )
+        raw, _ = self.run_agent_loop(prompt, json_mode=True)
+        ai_result = _parse_json_content(raw)
+        if not ai_result.get("flagged"):
+            return None
+
+        category = str(ai_result.get("category", ContentFlag.Category.OTHER))
+        if category not in self.VALID_CATEGORIES:
+            category = ContentFlag.Category.OTHER
+        reason = str(ai_result.get("reason") or f"Flagged by AI FiltrationAgent ({category}).")
+        confidence = max(0.0, min(1.0, float(ai_result.get("confidence", 0.85))))
+        return category, reason, confidence
+
+    def check_content(self, obj, text: str) -> ContentFlag | None:
+        """On-the-fly check invoked immediately when a user creates a post, build, or comment."""
+        result = self.analyze_text(text)
+        if result is None:
+            return None
+        category, reason, confidence = result
+        ct = ContentType.objects.get_for_model(obj)
+        flag, created = ContentFlag.objects.get_or_create(
+            content_type=ct,
+            object_id=obj.pk,
+            status=ContentFlag.Status.PENDING,
+            defaults={
+                "category": category,
+                "reason": reason,
+                "confidence_score": confidence,
+                "flagged_by_agent": True,
+            },
+        )
+        if created and hasattr(obj, "is_flagged"):
+            obj.is_flagged = True
+            obj.save(update_fields=["is_flagged"])
+        return flag
 
     def execute(self, **kwargs) -> tuple[int, str, dict]:
         targets = [
@@ -198,71 +421,319 @@ class FiltrationAgent(BaseAgent):
         total_scanned = 0
         total_flagged = 0
         for qs, extractor in targets:
-            scanned, flagged = self._scan_queryset(qs, extractor)
-            total_scanned += scanned
-            total_flagged += flagged
+            for obj in qs:
+                total_scanned += 1
+                if self.check_content(obj, extractor(obj)) is not None:
+                    total_flagged += 1
 
-        summary = f"Scanned {total_scanned} items and flagged {total_flagged} for review."
+        summary = f"AI FiltrationAgent scanned {total_scanned} items and flagged {total_flagged}."
         return total_scanned, summary, {"scanned": total_scanned, "flagged": total_flagged}
 
 
 class ModerationAgent(BaseAgent):
-    """Automatically processes high-confidence content flags."""
+    """AI moderation agent that reviews pending flags and executes removals or scoped bans."""
 
     agent_name = AgentRun.AgentName.MODERATION
-    AUTO_REMOVE_THRESHOLD = 0.90
+    temperature = 0.0
+    system_prompt = (
+        "You are BuildBoard's AI Moderation Agent. Use your tools to inspect pending ContentFlags "
+        "and each author's prior moderation/ban history, then decide whether to dismiss a flag, "
+        "remove the offending content, or issue a scoped ban ('comments', 'posts', or 'full') "
+        "for repeat/severe offenders."
+    )
+
+    def _tool_list_pending_flags(self, limit: int = 25) -> list[dict[str, Any]]:
+        flags = ContentFlag.objects.filter(status=ContentFlag.Status.PENDING).select_related(
+            "content_type"
+        )[: int(limit)]
+        items = []
+        for f in flags:
+            obj = f.content_object
+            author = getattr(obj, "author", None)
+            items.append(
+                {
+                    "flag_id": f.id,
+                    "content_type": f.content_type.model,
+                    "object_id": f.object_id,
+                    "category": f.category,
+                    "reason": f.reason,
+                    "confidence_score": f.confidence_score,
+                    "author_id": author.id if author else None,
+                    "author_username": author.username if author else None,
+                    "author_prior_bans": author.bans.count() if author else 0,
+                }
+            )
+        return items
+
+    def _tool_remove_content(self, flag_id: int, reason: str) -> dict[str, Any]:
+        flag = ContentFlag.objects.get(pk=int(flag_id))
+        set_content_deleted(flag=flag, deleted=True, reason=reason, performed_by_agent=True)
+        return {"flag_id": flag.id, "status": "removed"}
+
+    def _tool_dismiss_flag(self, flag_id: int) -> dict[str, Any]:
+        flag = ContentFlag.objects.get(pk=int(flag_id))
+        flag.status = ContentFlag.Status.DISMISSED
+        flag.resolved_at = timezone.now()
+        flag.save(update_fields=["status", "resolved_at"])
+        return {"flag_id": flag.id, "status": "dismissed"}
+
+    def _tool_ban_user(self, user_id: int, ban_type: str, reason: str) -> dict[str, Any]:
+        target = User.objects.get(pk=int(user_id))
+        ban_user(
+            target_user=target,
+            reason=reason,
+            ban_type_code=ban_type,
+            performed_by_agent=True,
+        )
+        return {"user_id": target.id, "ban_type": ban_type, "banned": True}
+
+    def get_tools(self) -> dict[str, tuple[dict[str, Any], Callable[..., Any]]]:
+        return {
+            "list_pending_flags": (
+                _tool_schema(
+                    "list_pending_flags",
+                    "List pending ContentFlags awaiting moderation review.",
+                    {"limit": {"type": "integer"}},
+                ),
+                self._tool_list_pending_flags,
+            ),
+            "remove_content": (
+                _tool_schema(
+                    "remove_content",
+                    "Soft-delete flagged content and mark the flag as removed.",
+                    {"flag_id": {"type": "integer"}, "reason": {"type": "string"}},
+                    required=["flag_id", "reason"],
+                ),
+                self._tool_remove_content,
+            ),
+            "dismiss_flag": (
+                _tool_schema(
+                    "dismiss_flag",
+                    "Dismiss a false-positive ContentFlag.",
+                    {"flag_id": {"type": "integer"}},
+                    required=["flag_id"],
+                ),
+                self._tool_dismiss_flag,
+            ),
+            "ban_user": (
+                _tool_schema(
+                    "ban_user",
+                    "Issue a scoped ban ('comments', 'posts', or 'full') to a user.",
+                    {
+                        "user_id": {"type": "integer"},
+                        "ban_type": {"type": "string", "enum": [BanType.COMMENTS, BanType.POSTS, BanType.FULL]},
+                        "reason": {"type": "string"},
+                    },
+                    required=["user_id", "ban_type", "reason"],
+                ),
+                self._tool_ban_user,
+            ),
+        }
 
     def execute(self, **kwargs) -> tuple[int, str, dict]:
-        threshold = float(kwargs.get("threshold", self.AUTO_REMOVE_THRESHOLD))
-        pending_flags = ContentFlag.objects.filter(
-            status=ContentFlag.Status.PENDING,
-            confidence_score__gte=threshold,
+        summary, trace = self.run_agent_loop(
+            "Review all pending content flags and take appropriate moderation actions."
         )
-        removed = 0
-        for flag in pending_flags:
-            set_content_deleted(
-                flag=flag,
-                deleted=True,
-                reason=f"Auto-removed by ModerationAgent: {flag.reason}",
-                performed_by_agent=True,
-            )
-            removed += 1
-        summary = f"Auto-removed {removed} high-confidence flagged items (threshold >= {threshold})."
-        return removed, summary, {"removed": removed, "threshold": threshold}
+        removed = sum(1 for s in trace if s["tool"] == "remove_content")
+        dismissed = sum(1 for s in trace if s["tool"] == "dismiss_flag")
+        banned = sum(1 for s in trace if s["tool"] == "ban_user")
+        return (
+            removed + dismissed,
+            summary,
+            {"removed": removed, "dismissed": dismissed, "banned": banned, "steps": len(trace)},
+        )
 
 
 class NotificationAgent(BaseAgent):
-    """Dispatches batch/digest notifications to users."""
+    """AI agent that composes and dispatches notifications to BuildBoard users."""
 
     agent_name = AgentRun.AgentName.NOTIFICATION
+    temperature = 0.3
+    system_prompt = (
+        "You are BuildBoard's AI Notification Agent. Craft clear, friendly notifications for "
+        "PC building enthusiasts and dispatch them using the send_notification tool."
+    )
+
+    def _tool_send_notification(
+        self, user_id: int, title: str, message: str, notification_type: str = "system"
+    ) -> dict[str, Any]:
+        recipient = User.objects.get(pk=int(user_id))
+        created = notify_user(
+            recipient=recipient,
+            notification_type=notification_type,
+            title=title,
+            message=message,
+        )
+        return {"user_id": recipient.id, "sent": bool(created)}
+
+    def get_tools(self) -> dict[str, tuple[dict[str, Any], Callable[..., Any]]]:
+        return {
+            "send_notification": (
+                _tool_schema(
+                    "send_notification",
+                    "Send a notification to a specific user.",
+                    {
+                        "user_id": {"type": "integer"},
+                        "title": {"type": "string"},
+                        "message": {"type": "string"},
+                        "notification_type": {"type": "string"},
+                    },
+                    required=["user_id", "title", "message"],
+                ),
+                self._tool_send_notification,
+            ),
+        }
 
     def execute(self, **kwargs) -> tuple[int, str, dict]:
         recipients = kwargs.get("recipients", [])
+        recipient_info = [{"user_id": u.id, "username": u.username} for u in recipients]
         title = kwargs.get("title", "BuildBoard Update")
         message = kwargs.get("message", "Check out the latest community builds and parts.")
         notification_type = kwargs.get("notification_type", "system")
-        sent = 0
-        for user in recipients:
-            if notify_user(
-                recipient=user,
-                notification_type=notification_type,
-                title=title,
-                message=message,
-            ):
-                sent += 1
-        summary = f"Dispatched {sent} notifications."
-        return sent, summary, {"sent": sent}
+
+        summary, trace = self.run_agent_loop(
+            json.dumps(
+                {
+                    "task": "Polish and dispatch this notification to every recipient listed.",
+                    "recipients": recipient_info,
+                    "draft_title": title,
+                    "draft_message": message,
+                    "notification_type": notification_type,
+                }
+            )
+        )
+        sent = sum(
+            1
+            for s in trace
+            if s["tool"] == "send_notification" and isinstance(s["result"], dict) and s["result"].get("sent")
+        )
+        return sent, summary, {"sent": sent, "steps": len(trace)}
 
 
 class CalculatorAgent(BaseAgent):
-    """Proposes an optimal PC build using current market prices and part benchmarks."""
+    """AI agent that queries live DB parts/offers and designs an optimal compatible PC build."""
 
     agent_name = AgentRun.AgentName.CALCULATOR
+    temperature = 0.2
+    system_prompt = (
+        "You are BuildBoard's AI PC Build Calculator Agent. "
+        "Use your tools to inspect the available in-stock PC parts, prices in PLN, specs, TDP, "
+        "and benchmark scores in the database. Design the single best compatible build for the "
+        "user's budget, use case, and preferences: allocate roughly 50-60% of budget to CPU+GPU "
+        "on GPU builds (scaling with budget), never overspend on motherboard over RAM, verify "
+        "socket/memory/PSU compatibility, and stay within or close to budget. "
+        "When ready, return strictly JSON (no markdown): "
+        '{"selected_offer_ids": [int, ...], "rationale": "concise explanation of choices and compatibility"}.'
+    )
+
+    def _tool_get_available_catalog(self, category: str | None = None, max_price_pln: float | None = None) -> list[dict[str, Any]]:
+        qs = PartOffer.objects.filter(in_stock=True).select_related("part", "retailer")
+        if category:
+            qs = qs.filter(part__category=category)
+        if max_price_pln is not None:
+            qs = qs.filter(price_pln__lte=Decimal(str(max_price_pln)))
+        offers = qs.order_by("part__category", "-part__benchmark_score", "price_pln")[:60]
+        return [
+            {
+                "offer_id": o.id,
+                "category": o.part.category,
+                "name": f"{o.part.manufacturer} {o.part.name}",
+                "price_pln": float(o.price_pln),
+                "benchmark_score": o.part.benchmark_score,
+                "tdp_watts": o.part.tdp_watts,
+                "specs": o.part.specs,
+                "retailer": o.retailer.name,
+            }
+            for o in offers
+        ]
+
+    def get_tools(self) -> dict[str, tuple[dict[str, Any], Callable[..., Any]]]:
+        return {
+            "get_available_catalog": (
+                _tool_schema(
+                    "get_available_catalog",
+                    "Query in-stock PC part offers from the BuildBoard database, optionally filtered by category and max price in PLN.",
+                    {
+                        "category": {
+                            "type": "string",
+                            "enum": [c[0] for c in Part.Category.choices],
+                        },
+                        "max_price_pln": {"type": "number"},
+                    },
+                ),
+                self._tool_get_available_catalog,
+            ),
+        }
+
+    def propose(
+        self,
+        *,
+        budget_pln: Decimal,
+        use_case: str = "gaming",
+        priorities: dict | None = None,
+    ) -> dict[str, Any]:
+        """Run the AI Calculator Agent and resolve its chosen offer_ids against the DB."""
+        raw, trace = self.run_agent_loop(
+            json.dumps(
+                {
+                    "budget_pln": float(budget_pln),
+                    "use_case": use_case,
+                    "priorities": priorities or {},
+                    "instruction": (
+                        "Inspect available in-stock offers using get_available_catalog, then return "
+                        'strictly JSON: {"selected_offer_ids": [int, ...], "rationale": "..."}.'
+                    ),
+                }
+            )
+        )
+        ai_result = _parse_json_content(raw)
+        offer_ids = [int(oid) for oid in ai_result.get("selected_offer_ids", [])]
+        offers_by_id = {
+            o.id: o
+            for o in PartOffer.objects.filter(id__in=offer_ids, in_stock=True).select_related(
+                "part", "retailer", "reflink"
+            )
+        }
+
+        selected: list[dict[str, Any]] = []
+        total_price = Decimal("0.00")
+        total_benchmark = 0.0
+        for oid in offer_ids:
+            offer = offers_by_id.get(oid)
+            if offer is None:
+                continue
+            reflink_url = None
+            if hasattr(offer, "reflink") and offer.reflink.is_valid:
+                reflink_url = offer.reflink.referral_url
+            selected.append(
+                {
+                    "category": offer.part.category,
+                    "part_id": offer.part_id,
+                    "part_name": offer.part.name,
+                    "manufacturer": offer.part.manufacturer,
+                    "benchmark_score": offer.part.benchmark_score,
+                    "retailer": offer.retailer.name,
+                    "offer_id": offer.id,
+                    "price_pln": str(offer.price_pln),
+                    "buy_url": reflink_url or offer.product_url,
+                }
+            )
+            total_price += offer.price_pln
+            total_benchmark += offer.part.benchmark_score
+
+        return {
+            "proposed_parts": selected,
+            "total_price_pln": total_price,
+            "estimated_benchmark_score": round(total_benchmark, 2),
+            "rationale": str(ai_result.get("rationale") or "").strip(),
+            "steps": len(trace),
+        }
 
     def execute(self, **kwargs) -> tuple[int, str, dict]:
         budget_pln = Decimal(str(kwargs.get("budget_pln", "5000.00")))
         use_case = kwargs.get("use_case", "gaming")
-        proposal = propose_optimal_build(budget_pln=budget_pln, use_case=use_case)
+        priorities = kwargs.get("priorities")
+        proposal = self.propose(budget_pln=budget_pln, use_case=use_case, priorities=priorities)
         count = len(proposal["proposed_parts"])
         return (
             count,
@@ -273,6 +744,7 @@ class CalculatorAgent(BaseAgent):
                 "total_price_pln": str(proposal["total_price_pln"]),
                 "estimated_benchmark_score": proposal["estimated_benchmark_score"],
                 "parts_count": count,
+                "steps": proposal["steps"],
             },
         )
 
