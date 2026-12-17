@@ -1,12 +1,13 @@
 """Views for user registration, profile CRUD, flairs, and leaderboards."""
 
 from django.contrib.auth import get_user_model
-from django.db.models import Count, Q
+from django.db.models import Q
+from django.utils import timezone
 from rest_framework import generics, permissions, viewsets
 from rest_framework.decorators import action
 from rest_framework.response import Response
 
-from .models import CommissionRecord, Flair, XPTransaction
+from .models import BanType, CommissionRecord, Flair, UserBan, XPTransaction
 from .serializers import (
     CommissionRecordSerializer,
     FlairSerializer,
@@ -22,7 +23,6 @@ User = get_user_model()
 class RegisterView(generics.CreateAPIView):
     """Register a new BuildBoard user account."""
 
-    queryset = User.objects.all()
     serializer_class = UserRegistrationSerializer
     permission_classes = [permissions.AllowAny]
 
@@ -45,9 +45,7 @@ class UserViewSet(viewsets.ReadOnlyModelViewSet):
     lookup_field = "username"
 
     def get_queryset(self):
-        return User.objects.select_related("active_flair").annotate(
-            builds_count=Count("builds", filter=Q(builds__is_published=True, builds__is_deleted=False))
-        )
+        return User.objects.select_related("active_flair")
 
     @action(detail=True, methods=["get"])
     def xp_history(self, request, username=None):
@@ -70,16 +68,20 @@ class FlairViewSet(viewsets.ReadOnlyModelViewSet):
 
 
 class LeaderboardView(generics.ListAPIView):
-    """Community leaderboards ranked by XP or published builds."""
+    """Community leaderboards ranked by XP or persisted published builds count."""
 
     serializer_class = UserPublicSerializer
     permission_classes = [permissions.AllowAny]
 
     def get_queryset(self):
         sort_by = self.request.query_params.get("by", "xp")
-        qs = User.objects.filter(is_banned=False).select_related("active_flair").annotate(
-            builds_count=Count("builds", filter=Q(builds__is_published=True, builds__is_deleted=False))
-        )
+        now = timezone.now()
+        fully_banned_user_ids = UserBan.objects.filter(
+            Q(expires_at__isnull=True) | Q(expires_at__gt=now),
+            is_active=True,
+            ban_type__code=BanType.FULL,
+        ).values_list("user_id", flat=True)
+        qs = User.objects.exclude(id__in=fully_banned_user_ids).select_related("active_flair")
         if sort_by == "builds":
-            return qs.order_by("-builds_count", "-xp")
-        return qs.order_by("-xp", "-builds_count")
+            return qs.order_by("-published_builds_count", "-xp")
+        return qs.order_by("-xp", "-published_builds_count")

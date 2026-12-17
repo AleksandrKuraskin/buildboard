@@ -1,9 +1,9 @@
-"""Serializers for user accounts, profiles, flairs, XP, and commissions."""
+"""Serializers for user accounts, profiles, flairs, bans, XP, and commissions."""
 
 from django.contrib.auth import get_user_model
 from rest_framework import serializers
 
-from .models import CommissionRecord, Flair, XPTransaction
+from .models import BanType, CommissionRecord, Flair, UserBan, XPTransaction
 
 User = get_user_model()
 
@@ -14,9 +14,32 @@ class FlairSerializer(serializers.ModelSerializer):
         fields = ["id", "name", "slug", "description", "min_level", "badge_color", "icon"]
 
 
+class BanTypeSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = BanType
+        fields = ["id", "code", "name", "description"]
+
+
+class UserBanSerializer(serializers.ModelSerializer):
+    ban_type = BanTypeSerializer(read_only=True)
+
+    class Meta:
+        model = UserBan
+        fields = [
+            "id",
+            "ban_type",
+            "reason",
+            "performed_by_agent",
+            "expires_at",
+            "is_active",
+            "created_at",
+        ]
+
+
 class UserPublicSerializer(serializers.ModelSerializer):
     active_flair = FlairSerializer(read_only=True)
-    builds_count = serializers.IntegerField(read_only=True, default=0)
+    builds_count = serializers.IntegerField(source="published_builds_count", read_only=True)
+    is_banned = serializers.BooleanField(read_only=True)
 
     class Meta:
         model = User
@@ -26,7 +49,6 @@ class UserPublicSerializer(serializers.ModelSerializer):
             "bio",
             "avatar_url",
             "banner_url",
-            "profile_theme",
             "xp",
             "level",
             "active_flair",
@@ -38,6 +60,10 @@ class UserPublicSerializer(serializers.ModelSerializer):
 
 class UserProfileSerializer(serializers.ModelSerializer):
     active_flair_detail = FlairSerializer(source="active_flair", read_only=True)
+    builds_count = serializers.IntegerField(source="published_builds_count", read_only=True)
+    is_banned = serializers.BooleanField(read_only=True)
+    active_bans = serializers.SerializerMethodField()
+    next_level_xp = serializers.SerializerMethodField()
 
     class Meta:
         model = User
@@ -50,25 +76,34 @@ class UserProfileSerializer(serializers.ModelSerializer):
             "bio",
             "avatar_url",
             "banner_url",
-            "profile_theme",
             "xp",
             "level",
+            "next_level_xp",
+            "builds_count",
+            "tokens_balance",
             "active_flair",
             "active_flair_detail",
             "is_banned",
-            "ban_reason",
-            "banned_until",
+            "active_bans",
             "date_joined",
         ]
         read_only_fields = [
             "id",
             "xp",
             "level",
+            "next_level_xp",
+            "builds_count",
+            "tokens_balance",
             "is_banned",
-            "ban_reason",
-            "banned_until",
+            "active_bans",
             "date_joined",
         ]
+
+    def get_active_bans(self, obj) -> list[dict]:
+        return UserBanSerializer(obj.active_bans_qs(), many=True).data
+
+    def get_next_level_xp(self, obj) -> int:
+        return User.xp_for_level(obj.level + 1)
 
     def validate_active_flair(self, flair):
         if flair and self.instance and flair.min_level > self.instance.level:
@@ -102,4 +137,16 @@ class XPTransactionSerializer(serializers.ModelSerializer):
 class CommissionRecordSerializer(serializers.ModelSerializer):
     class Meta:
         model = CommissionRecord
-        fields = ["id", "build", "reflink", "amount_pln", "status", "created_at"]
+        fields = [
+            "id",
+            "build",
+            "reflink",
+            "click",
+            "gross_amount_pln",
+            "creator_share_rate",
+            "amount_pln",
+            "platform_amount_pln",
+            "tokens_awarded",
+            "status",
+            "created_at",
+        ]
