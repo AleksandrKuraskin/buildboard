@@ -153,3 +153,15 @@ REST_FRAMEWORK = {
 # https://github.com/adamchainz/django-cors-headers
 
 CORS_ALLOW_CREDENTIALS = True
+
+
+# AI Agents / LLM Configuration (OpenAI-compatible Chat Completions API)
+
+LLM_API_KEY = (
+    os.environ.get("LLM_API_KEY", "")
+    or os.environ.get("OPENAI_API_KEY", "")
+    or os.environ.get("GEMINI_API_KEY", "")
+)
+LLM_BASE_URL = os.environ.get("LLM_BASE_URL", "https://api.openai.com/v1")
+LLM_MODEL = os.environ.get("LLM_MODEL", "gpt-4o-mini")
+LLM_TIMEOUT_SECONDS = int(os.environ.get("LLM_TIMEOUT_SECONDS", "25"))

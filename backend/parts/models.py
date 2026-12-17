@@ -1,4 +1,7 @@
-"""Models for the PC parts public database, retailer offers, reflinks, and reviews."""
+"""Models for the PC parts public database, retailer offers, reflinks, clicks, and reviews."""
+
+import uuid
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from django.conf import settings
 from django.core.validators import MaxValueValidator, MinValueValidator
@@ -105,6 +108,53 @@ class Reflink(TimeStampedModel):
 
     def __str__(self) -> str:
         return f"Reflink({self.offer}) [{'valid' if self.is_valid else 'invalid'}]"
+
+
+class ReflinkClick(TimeStampedModel):
+    """Per-click attribution record linking an outbound affiliate click to a specific Build.
+
+    Each click gets a unique `tracking_token` passed to the affiliate network as a `subid`
+    parameter so that purchases of the same part from Build A vs Build B are attributed
+    to the right build author while the platform owner receives the primary payout.
+    """
+
+    tracking_token = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
+    reflink = models.ForeignKey(Reflink, on_delete=models.CASCADE, related_name="clicks")
+    build = models.ForeignKey(
+        "builds.Build",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="reflink_clicks",
+    )
+    build_author = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="attributed_reflink_clicks",
+    )
+    clicked_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="reflink_clicks_made",
+    )
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def build_tracked_url(self, param_name: str = "subid") -> str:
+        """Return the base referral URL with this click's unique sub-ID appended."""
+        parsed = urlparse(self.reflink.referral_url)
+        query_params = dict(parse_qsl(parsed.query, keep_blank_values=True))
+        query_params[param_name] = str(self.tracking_token)
+        return urlunparse(parsed._replace(query=urlencode(query_params)))
+
+    def __str__(self) -> str:
+        build_label = self.build.slug if self.build_id else "direct"
+        return f"Click {self.tracking_token} ({build_label})"
 
 
 class PartReview(TimeStampedModel):

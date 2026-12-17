@@ -1,8 +1,10 @@
-"""Views for the PC build calculator."""
+"""Views for the AI-powered PC build calculator."""
 
 from rest_framework import generics, permissions, status
 from rest_framework.response import Response
 from rest_framework.views import APIView
+
+from agents.llm import AIConfigurationError, LLMRequestError
 
 from .models import CalculatorRequest
 from .serializers import CalculatorInputSerializer, CalculatorRequestSerializer
@@ -10,7 +12,7 @@ from .services import propose_optimal_build
 
 
 class ProposeBuildView(APIView):
-    """Propose an optimal PC build for a given budget and use case."""
+    """Propose an optimal PC build using the AI CalculatorAgent."""
 
     permission_classes = [permissions.AllowAny]
 
@@ -19,11 +21,18 @@ class ProposeBuildView(APIView):
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
 
-        proposal = propose_optimal_build(
-            budget_pln=data["budget_pln"],
-            use_case=data["use_case"],
-            priorities=data.get("priority_preferences"),
-        )
+        try:
+            proposal = propose_optimal_build(
+                budget_pln=data["budget_pln"],
+                use_case=data["use_case"],
+                priorities=data.get("priority_preferences"),
+            )
+        except (AIConfigurationError, LLMRequestError) as exc:
+            return Response(
+                {"detail": str(exc)},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
         record = CalculatorRequest.objects.create(
             user=request.user if request.user.is_authenticated else None,
             budget_pln=data["budget_pln"],

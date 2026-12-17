@@ -1,12 +1,25 @@
 """Views for forum categories, threads, and replies."""
 
+import logging
+
 from django.db.models import Count, F, Q
 from rest_framework import permissions, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.response import Response
 
-from core.permissions import IsAuthorOrReadOnly, IsNotBanned
+from agents.llm import AIConfigurationError, LLMRequestError
+from agents.services import FiltrationAgent
+from core.permissions import CanCreateComments, CanCreatePosts, IsAuthorOrReadOnly
 from notifications.services import notify_user
+
+logger = logging.getLogger(__name__)
+
+
+def _run_filtration_on_the_fly(obj, text: str) -> None:
+    try:
+        FiltrationAgent().check_content(obj, text)
+    except (AIConfigurationError, LLMRequestError) as exc:
+        logger.warning("On-the-fly AI filtration skipped: %s", exc)
 
 from .models import ForumCategory, Thread
 from .serializers import (
@@ -36,7 +49,7 @@ class ThreadViewSet(viewsets.ModelViewSet):
     lookup_field = "slug"
     permission_classes = [
         permissions.IsAuthenticatedOrReadOnly,
-        IsNotBanned,
+        CanCreatePosts,
         IsAuthorOrReadOnly,
     ]
 
@@ -69,12 +82,13 @@ class ThreadViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         thread = serializer.save(author=self.request.user)
+        _run_filtration_on_the_fly(thread, f"{thread.title}\n{thread.content}")
         self.request.user.award_xp(20, f"Created thread: {thread.title}")
 
     @action(
         detail=True,
         methods=["get", "post"],
-        permission_classes=[permissions.IsAuthenticatedOrReadOnly, IsNotBanned],
+        permission_classes=[permissions.IsAuthenticatedOrReadOnly, CanCreateComments],
     )
     def posts(self, request, slug=None):
         """List or add replies to a thread."""
@@ -92,6 +106,7 @@ class ThreadViewSet(viewsets.ModelViewSet):
         serializer = PostSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         post = serializer.save(thread=thread, author=request.user)
+        _run_filtration_on_the_fly(post, post.content)
         request.user.award_xp(10, f"Replied in thread: {thread.title}")
         if thread.author != request.user:
             notify_user(

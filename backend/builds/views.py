@@ -1,12 +1,25 @@
 """Views for publishing, browsing, rating, and commenting on PC builds."""
 
+import logging
+
 from django.db.models import Avg, Count, F, Q
 from rest_framework import permissions, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.response import Response
 
-from core.permissions import IsAuthorOrReadOnly, IsNotBanned
+from agents.llm import AIConfigurationError, LLMRequestError
+from agents.services import FiltrationAgent
+from core.permissions import CanCreateComments, CanCreatePosts, IsAuthorOrReadOnly, IsNotBanned
 from notifications.services import notify_user
+
+logger = logging.getLogger(__name__)
+
+
+def _run_filtration_on_the_fly(obj, text: str) -> None:
+    try:
+        FiltrationAgent().check_content(obj, text)
+    except (AIConfigurationError, LLMRequestError) as exc:
+        logger.warning("On-the-fly AI filtration skipped: %s", exc)
 
 from .models import Build, BuildComment, BuildRating
 from .serializers import (
@@ -23,7 +36,7 @@ class BuildViewSet(viewsets.ModelViewSet):
     lookup_field = "slug"
     permission_classes = [
         permissions.IsAuthenticatedOrReadOnly,
-        IsNotBanned,
+        CanCreatePosts,
         IsAuthorOrReadOnly,
     ]
 
@@ -75,6 +88,7 @@ class BuildViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         build = serializer.save(author=self.request.user)
+        _run_filtration_on_the_fly(build, f"{build.title}\n{build.description}")
         self.request.user.award_xp(50, f"Published build: {build.title}")
 
     @action(
@@ -109,7 +123,7 @@ class BuildViewSet(viewsets.ModelViewSet):
     @action(
         detail=True,
         methods=["get", "post"],
-        permission_classes=[permissions.IsAuthenticatedOrReadOnly, IsNotBanned],
+        permission_classes=[permissions.IsAuthenticatedOrReadOnly, CanCreateComments],
     )
     def comments(self, request, slug=None):
         """List or post comments on a build."""
@@ -121,6 +135,7 @@ class BuildViewSet(viewsets.ModelViewSet):
         serializer = BuildCommentSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         comment = serializer.save(build=build, author=request.user)
+        _run_filtration_on_the_fly(comment, comment.content)
         request.user.award_xp(10, f"Commented on build: {build.title}")
         if build.author != request.user:
             notify_user(
