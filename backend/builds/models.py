@@ -54,10 +54,18 @@ class Build(ModeratableModel):
 
 
 class BuildPart(models.Model):
-    """Association between a PC build and a hardware part (with optional retailer offer/reflink)."""
+    """Association between a PC build and a hardware part (DB part or custom part name)."""
 
     build = models.ForeignKey(Build, on_delete=models.CASCADE, related_name="build_parts")
-    part = models.ForeignKey("parts.Part", on_delete=models.PROTECT, related_name="in_builds")
+    category = models.CharField(max_length=32, default="other", db_index=True)
+    part = models.ForeignKey(
+        "parts.Part",
+        on_delete=models.PROTECT,
+        related_name="in_builds",
+        null=True,
+        blank=True,
+    )
+    custom_part_name = models.CharField(max_length=255, blank=True)
     preferred_offer = models.ForeignKey(
         "parts.PartOffer",
         on_delete=models.SET_NULL,
@@ -69,22 +77,30 @@ class BuildPart(models.Model):
     custom_price_pln = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
 
     class Meta:
-        ordering = ["part__category", "id"]
+        ordering = ["category", "id"]
 
     def __str__(self) -> str:
-        return f"{self.quantity}x {self.part.name} in {self.build.title}"
+        label = self.part.name if self.part_id else (self.custom_part_name or "Custom Part")
+        return f"{self.quantity}x {label} in {self.build.title}"
 
 
 class BuildImage(TimeStampedModel):
-    """Gallery image attached to a PC build."""
+    """Gallery image attached to a PC build (uploaded file or URL)."""
 
     build = models.ForeignKey(Build, on_delete=models.CASCADE, related_name="images")
-    image_url = models.URLField(max_length=500)
+    image = models.FileField(upload_to="builds/", null=True, blank=True)
+    image_url = models.URLField(max_length=500, blank=True)
     caption = models.CharField(max_length=255, blank=True)
     order = models.PositiveSmallIntegerField(default=0)
 
     class Meta:
         ordering = ["order", "id"]
+
+    @property
+    def resolved_url(self) -> str:
+        if self.image:
+            return self.image.url
+        return self.image_url
 
     def __str__(self) -> str:
         return f"Image #{self.order} for {self.build.title}"

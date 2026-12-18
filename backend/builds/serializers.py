@@ -6,28 +6,69 @@ from parts.serializers import PartListSerializer, PartOfferSerializer
 
 from .models import Build, BuildComment, BuildImage, BuildPart, BuildRating
 
+REQUIRED_BUILD_CATEGORIES: tuple[tuple[str, str], ...] = (
+    ("cpu", "CPU"),
+    ("motherboard", "Motherboard"),
+    ("ram", "RAM"),
+    ("storage", "Storage"),
+    ("psu", "Power Supply (PSU)"),
+    ("case", "PC Case"),
+)
+
 
 class BuildImageSerializer(serializers.ModelSerializer):
+    image_url = serializers.CharField(required=False, allow_blank=True)
+    is_thumbnail = serializers.SerializerMethodField()
+
     class Meta:
         model = BuildImage
-        fields = ["id", "image_url", "caption", "order"]
+        fields = ["id", "image_url", "caption", "order", "is_thumbnail"]
+
+    def get_is_thumbnail(self, obj) -> bool:
+        return obj.order == 0
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        data["image_url"] = instance.resolved_url
+        return data
 
 
 class BuildPartSerializer(serializers.ModelSerializer):
     part_detail = PartListSerializer(source="part", read_only=True)
     offer_detail = PartOfferSerializer(source="preferred_offer", read_only=True)
+    is_custom = serializers.SerializerMethodField()
 
     class Meta:
         model = BuildPart
         fields = [
             "id",
+            "category",
             "part",
+            "custom_part_name",
+            "is_custom",
             "part_detail",
             "preferred_offer",
             "offer_detail",
             "quantity",
             "custom_price_pln",
         ]
+
+    def get_is_custom(self, obj) -> bool:
+        return obj.part_id is None
+
+    def validate(self, attrs):
+        part = attrs.get("part")
+        custom_name = (attrs.get("custom_part_name") or "").strip()
+        if part is None and not custom_name:
+            raise serializers.ValidationError(
+                "Each build component must either select a database part or specify a custom part name."
+            )
+        if part is not None:
+            attrs["category"] = part.category
+            attrs["custom_part_name"] = ""
+        else:
+            attrs["custom_part_name"] = custom_name
+        return attrs
 
 
 class BuildRatingSerializer(serializers.ModelSerializer):
@@ -93,7 +134,7 @@ class BuildListSerializer(serializers.ModelSerializer):
 
     def get_cover_image(self, obj) -> str | None:
         first_image = obj.images.first()
-        return first_image.image_url if first_image else None
+        return first_image.resolved_url if first_image else None
 
 
 class BuildDetailSerializer(BuildListSerializer):
@@ -110,13 +151,40 @@ class BuildDetailSerializer(BuildListSerializer):
         ]
         read_only_fields = ["id", "author", "author_username", "views_count", "is_flagged"]
 
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        parts_data = attrs.get("build_parts")
+        if self.instance is None:
+            parts_list = parts_data or []
+            present = {
+                (item["part"].category if item.get("part") else item.get("category", "")).lower()
+                for item in parts_list
+            }
+            missing = [
+                label for code, label in REQUIRED_BUILD_CATEGORIES if code not in present
+            ]
+            if missing:
+                raise serializers.ValidationError(
+                    {
+                        "detail": (
+                            "A complete PC build must include all essential components. "
+                            f"Missing: {', '.join(missing)}."
+                        ),
+                        "missing_categories": [
+                            code for code, _ in REQUIRED_BUILD_CATEGORIES if code not in present
+                        ],
+                    }
+                )
+        return attrs
+
     def create(self, validated_data):
         parts_data = validated_data.pop("build_parts", [])
         images_data = validated_data.pop("images", [])
         build = Build.objects.create(**validated_data)
         for part_item in parts_data:
             BuildPart.objects.create(build=build, **part_item)
-        for image_item in images_data:
+        for idx, image_item in enumerate(images_data):
+            image_item.setdefault("order", idx)
             BuildImage.objects.create(build=build, **image_item)
         build.recalculate_total_price()
         return build
@@ -134,6 +202,7 @@ class BuildDetailSerializer(BuildListSerializer):
             instance.recalculate_total_price()
         if images_data is not None:
             instance.images.all().delete()
-            for image_item in images_data:
+            for idx, image_item in enumerate(images_data):
+                image_item.setdefault("order", idx)
                 BuildImage.objects.create(build=instance, **image_item)
         return instance

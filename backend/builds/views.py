@@ -1,10 +1,12 @@
 """Views for publishing, browsing, rating, and commenting on PC builds."""
 
 import logging
+import os
 
 from django.db.models import Avg, Count, F, Q
 from rest_framework import permissions, status, viewsets
 from rest_framework.decorators import action
+from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.response import Response
 
 from agents.llm import AIConfigurationError, LLMRequestError
@@ -21,13 +23,17 @@ def _run_filtration_on_the_fly(obj, text: str) -> None:
     except (AIConfigurationError, LLMRequestError) as exc:
         logger.warning("On-the-fly AI filtration skipped: %s", exc)
 
-from .models import Build, BuildComment, BuildRating
+from .models import Build, BuildComment, BuildImage, BuildRating
 from .serializers import (
     BuildCommentSerializer,
     BuildDetailSerializer,
+    BuildImageSerializer,
     BuildListSerializer,
     BuildRatingSerializer,
 )
+
+ALLOWED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
+MAX_IMAGE_SIZE_BYTES = 10 * 1024 * 1024  # 10 MB
 
 
 class BuildViewSet(viewsets.ModelViewSet):
@@ -90,6 +96,71 @@ class BuildViewSet(viewsets.ModelViewSet):
         build = serializer.save(author=self.request.user)
         _run_filtration_on_the_fly(build, f"{build.title}\n{build.description}")
         self.request.user.award_xp(50, f"Published build: {build.title}")
+
+    @action(
+        detail=True,
+        methods=["post"],
+        permission_classes=[permissions.IsAuthenticated, IsAuthorOrReadOnly],
+        parser_classes=[MultiPartParser, FormParser],
+    )
+    def upload_images(self, request, slug=None):
+        """Upload ordered image files for a build. The first image (order=0) is the thumbnail."""
+        build = self.get_object()
+        if build.author != request.user and not request.user.is_staff:
+            return Response(
+                {"detail": "You can only upload images to your own builds."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        files = request.FILES.getlist("images")
+        if not files:
+            return Response(
+                {"detail": "Please attach at least one image file."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        for uploaded in files:
+            ext = os.path.splitext(uploaded.name or "")[1].lower()
+            if ext not in ALLOWED_IMAGE_EXTENSIONS:
+                return Response(
+                    {
+                        "detail": (
+                            f"Unsupported file type '{ext or 'unknown'}'. "
+                            "Allowed formats: JPG, PNG, WebP, GIF."
+                        )
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if uploaded.size > MAX_IMAGE_SIZE_BYTES:
+                return Response(
+                    {"detail": f"File '{uploaded.name}' exceeds the 10 MB size limit."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        captions = request.data.getlist("captions") if hasattr(request.data, "getlist") else []
+        replace = str(request.data.get("replace", "true")).lower() != "false"
+        if replace:
+            build.images.all().delete()
+            start_order = 0
+        else:
+            last = build.images.order_by("-order").first()
+            start_order = (last.order + 1) if last else 0
+
+        created_images = []
+        for idx, uploaded in enumerate(files):
+            caption = captions[idx] if idx < len(captions) else ""
+            img = BuildImage.objects.create(
+                build=build,
+                image=uploaded,
+                caption=caption,
+                order=start_order + idx,
+            )
+            created_images.append(img)
+
+        return Response(
+            BuildImageSerializer(created_images, many=True).data,
+            status=status.HTTP_201_CREATED,
+        )
 
     @action(
         detail=True,
