@@ -1,0 +1,231 @@
+@use 'sass:list';
+@use 'variables' as v;
+@use 'mixins' as m;
+
+// Generic Bootstrap-like Buttons
+.bs-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.45rem;
+  padding: 0.4375rem 0.875rem;
+  font-size: 0.9375rem;
+  font-weight: 500;
+  line-height: 1.5;
+  border-radius: v.$radius-md;
+  border: 1px solid transparent;
+  cursor: pointer;
+  text-decoration: none;
+  user-select: none;
+  transition:
+    color v.$transition-fast,
+    background-color v.$transition-fast,
+    border-color v.$transition-fast,
+    box-shadow v.$transition-fast,
+    transform v.$transition-fast;
+
+  &:active:not(:disabled) {
+    transform: translateY(1px);
+  }
+
+  &:disabled {
+    opacity: 0.65;
+    cursor: not-allowed;
+  }
+
+  &-sm {
+    padding: 0.25rem 0.6rem;
+    font-size: 0.8125rem;
+    border-radius: v.$radius-sm;
+  }
+
+  &-lg {
+    padding: 0.6rem 1.2rem;
+    font-size: 1.0625rem;
+    border-radius: v.$radius-lg;
+  }
+}
+
+@each $name, $tuple in v.$theme-colors {
+  $bg: list.nth($tuple, 1);
+  $color: list.nth($tuple, 2);
+  $hover-bg: list.nth($tuple, 3);
+
+  .bs-btn-#{$name} {
+    @include m.bs-button-variant($bg, $color, $hover-bg);
+  }
+
+  .bs-btn-outline-#{$name} {
+    $hover-text: v.$white;
+    @if $name == 'warning' or $name == 'info' or $name == 'light' {
+      $hover-text: v.$dark;
+    }
+    @include m.bs-button-outline-variant($bg, $hover-text);
+  }
+
+  .bs-badge-#{$name} {
+    background-color: $bg;
+    color: $color;
+  }
+}
+
+// Generic Bootstrap-like Cards
+.bs-card {
+  background-color: v.$white;
+  border: 1px solid v.$border-color;
+  border-radius: v.$radius-lg;
+  box-shadow: v.$shadow-sm;
+  overflow: hidden;
+
+  &-hover {
+    @include m.card-elevation;
+  }
+
+  &-header {
+    padding: 0.75rem 1.25rem;
+    background-color: color-mix(in oklab, #{v.$dark} 3%, transparent);
+    border-bottom: 1px solid v.$border-color;
+    font-weight: 600;
+  }
+
+  &-body {
+    padding: 1.25rem;
+  }
+
+  &-footer {
+    padding: 0.75rem 1.25rem;
+    background-color: color-mix(in oklab, #{v.$dark} 3%, transparent);
+    border-top: 1px solid v.$border-color;
+  }
+}
+
+// Generic Bootstrap-like Badges
+.bs-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.28em 0.6em;
+  font-size: 0.75rem;
+  font-weight: 600;
+  line-height: 1.1;
+  border-radius: v.$radius-md;
+  white-space: nowrap;
+
+  &-pill {
+    border-radius: v.$radius-pill;
+  }
+}
+
+// Generic Bootstrap-like Alerts
+.bs-alert {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.875rem 1rem;
+  border: 1px solid transparent;
+  border-radius: v.$radius-md;
+  font-size: 0.9375rem;
+}
+
+@each $name, $tuple in v.$alert-variants {
+  .bs-alert-#{$name} {
+    @include m.bs-alert-variant(list.nth($tuple, 1), list.nth($tuple, 2), list.nth($tuple, 3));
+  }
+}
+
+// Generic Bootstrap-like Form Controls
+.bs-form-label {
+  display: inline-block;
+  margin-bottom: 0.375rem;
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: v.$dark;
+}
+
+.bs-form-control,
+.bs-form-select {
+  display: block;
+  width: 100%;
+  padding: 0.4375rem 0.75rem;
+  font-size: 0.9375rem;
+  line-height: 1.5;
+  color: v.$dark;
+  background-color: v.$white;
+  border: 1px solid v.$input-border-color;
+  border-radius: v.$radius-md;
+  transition:
+    border-color v.$transition-fast,
+    box-shadow v.$transition-fast;
+
+  &:focus {
+    border-color: v.$primary-focus;
+    @include m.focus-ring(v.$primary);
+  }
+
+  &::placeholder {
+    color: v.$placeholder-color;
+  }
+}
+
+// Generic Bootstrap-like Table
+.bs-table-responsive {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.bs-table {
+  width: 100%;
+  border-collapse: collapse;
+  color: v.$dark;
+  font-size: 0.9375rem;
+
+  thead th {
+    padding: 0.75rem 1rem;
+    text-align: left;
+    font-weight: 600;
+    background-color: v.$light;
+    border-bottom: 2px solid v.$border-color;
+    white-space: nowrap;
+  }
+
+  tbody td {
+    padding: 0.75rem 1rem;
+    border-bottom: 1px solid v.$border-color;
+    vertical-align: middle;
+  }
+
+  tbody tr {
+    transition: background-color v.$transition-fast;
+
+    &:hover {
+      background-color: color-mix(in oklab, #{v.$primary} 4%, transparent);
+    }
+  }
+}
+
+// Bootstrap-like Jumbotron
+.bs-jumbotron {
+  background: linear-gradient(135deg, v.$primary 0%, v.$primary-hover 60%, v.$primary-deep 100%);
+  color: v.$white;
+  border-radius: v.$radius-lg;
+  box-shadow: v.$shadow-md;
+}
+
+// Shimmering Skeleton Loaders
+.bb-skeleton {
+  display: block;
+  border-radius: v.$radius-sm;
+  background: linear-gradient(90deg, v.$border-color 25%, v.$light 50%, v.$border-color 75%);
+  background-size: 200% 100%;
+  animation: bb-shimmer 1.35s ease-in-out infinite;
+
+  &-circle {
+    border-radius: 50%;
+  }
+
+  &-pill {
+    border-radius: v.$radius-pill;
+  }
+}

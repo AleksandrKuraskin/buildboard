@@ -1,0 +1,33 @@
+@use 'styles/variables' as v;
+@use 'styles/mixins';
+@use 'styles/animations';
+@use 'styles/bootstrap-components';
+
+html {
+  scrollbar-gutter: stable;
+}
+
+html,
+body {
+  min-height: 100%;
+  font-family:
+    system-ui,
+    -apple-system,
+    'Segoe UI',
+    Roboto,
+    'Helvetica Neue',
+    Arial,
+    sans-serif;
+  background-color: v.$body-bg;
+  color: v.$body-color;
+}
+
+a {
+  transition: color v.$transition-fast;
+}
+
+main > router-outlet + * {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+}

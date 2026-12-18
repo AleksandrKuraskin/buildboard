@@ -1,0 +1,46 @@
+@import 'tailwindcss';
+
+:root {
+  --bb-primary: var(--color-blue-600);
+  --bb-primary-hover: var(--color-blue-700);
+  --bb-primary-deep: var(--color-blue-800);
+  --bb-primary-focus: var(--color-blue-400);
+  --bb-secondary: var(--color-gray-500);
+  --bb-secondary-hover: var(--color-gray-600);
+  --bb-success: var(--color-emerald-600);
+  --bb-success-hover: var(--color-emerald-700);
+  --bb-danger: var(--color-red-600);
+  --bb-danger-hover: var(--color-red-700);
+  --bb-warning: var(--color-amber-400);
+  --bb-warning-hover: var(--color-amber-500);
+  --bb-info: var(--color-cyan-500);
+  --bb-info-hover: var(--color-cyan-600);
+  --bb-light: var(--color-gray-50);
+  --bb-light-hover: var(--color-gray-200);
+  --bb-dark: var(--color-gray-900);
+  --bb-dark-hover: var(--color-gray-950);
+  --bb-white: var(--color-white);
+  --bb-black: var(--color-black);
+  --bb-border: var(--color-gray-200);
+  --bb-input-border: var(--color-gray-300);
+  --bb-placeholder: var(--color-gray-400);
+
+  --bb-alert-primary-bg: var(--color-blue-100);
+  --bb-alert-primary-border: var(--color-blue-300);
+  --bb-alert-primary-text: var(--color-blue-950);
+  --bb-alert-secondary-bg: var(--color-gray-100);
+  --bb-alert-secondary-border: var(--color-gray-300);
+  --bb-alert-secondary-text: var(--color-gray-800);
+  --bb-alert-success-bg: var(--color-emerald-100);
+  --bb-alert-success-border: var(--color-emerald-300);
+  --bb-alert-success-text: var(--color-emerald-950);
+  --bb-alert-danger-bg: var(--color-red-100);
+  --bb-alert-danger-border: var(--color-red-300);
+  --bb-alert-danger-text: var(--color-red-950);
+  --bb-alert-warning-bg: var(--color-amber-100);
+  --bb-alert-warning-border: var(--color-amber-300);
+  --bb-alert-warning-text: var(--color-amber-950);
+  --bb-alert-info-bg: var(--color-cyan-100);
+  --bb-alert-info-border: var(--color-cyan-300);
+  --bb-alert-info-text: var(--color-cyan-950);
+}

@@ -1,0 +1,61 @@
+// Tailwind-backed Sass design tokens
+$primary: var(--bb-primary);
+$primary-hover: var(--bb-primary-hover);
+$primary-deep: var(--bb-primary-deep);
+$primary-focus: var(--bb-primary-focus);
+$secondary: var(--bb-secondary);
+$secondary-hover: var(--bb-secondary-hover);
+$success: var(--bb-success);
+$success-hover: var(--bb-success-hover);
+$danger: var(--bb-danger);
+$danger-hover: var(--bb-danger-hover);
+$warning: var(--bb-warning);
+$warning-hover: var(--bb-warning-hover);
+$info: var(--bb-info);
+$info-hover: var(--bb-info-hover);
+$light: var(--bb-light);
+$light-hover: var(--bb-light-hover);
+$dark: var(--bb-dark);
+$dark-hover: var(--bb-dark-hover);
+$white: var(--bb-white);
+$black: var(--bb-black);
+
+$body-bg: var(--bb-light);
+$body-color: var(--bb-dark);
+$muted-color: var(--bb-secondary);
+$border-color: var(--bb-border);
+$input-border-color: var(--bb-input-border);
+$placeholder-color: var(--bb-placeholder);
+
+$radius-sm: 0.25rem;
+$radius-md: 0.375rem;
+$radius-lg: 0.5rem;
+$radius-pill: 50rem;
+
+$shadow-sm: 0 0.125rem 0.25rem color-mix(in oklab, var(--bb-black) 7.5%, transparent);
+$shadow-md: 0 0.5rem 1rem color-mix(in oklab, var(--bb-black) 10%, transparent);
+$shadow-lg: 0 1rem 2rem color-mix(in oklab, var(--bb-black) 15%, transparent);
+
+$transition-fast: 150ms cubic-bezier(0.4, 0, 0.2, 1);
+$transition-base: 220ms cubic-bezier(0.4, 0, 0.2, 1);
+$transition-slow: 320ms cubic-bezier(0.22, 1, 0.36, 1);
+
+$theme-colors: (
+  'primary': ($primary, $white, $primary-hover),
+  'secondary': ($secondary, $white, $secondary-hover),
+  'success': ($success, $white, $success-hover),
+  'danger': ($danger, $white, $danger-hover),
+  'warning': ($warning, $dark, $warning-hover),
+  'info': ($info, $dark, $info-hover),
+  'dark': ($dark, $white, $dark-hover),
+  'light': ($light, $dark, $light-hover),
+);
+
+$alert-variants: (
+  'primary': (var(--bb-alert-primary-bg), var(--bb-alert-primary-border), var(--bb-alert-primary-text)),
+  'secondary': (var(--bb-alert-secondary-bg), var(--bb-alert-secondary-border), var(--bb-alert-secondary-text)),
+  'success': (var(--bb-alert-success-bg), var(--bb-alert-success-border), var(--bb-alert-success-text)),
+  'danger': (var(--bb-alert-danger-bg), var(--bb-alert-danger-border), var(--bb-alert-danger-text)),
+  'warning': (var(--bb-alert-warning-bg), var(--bb-alert-warning-border), var(--bb-alert-warning-text)),
+  'info': (var(--bb-alert-info-bg), var(--bb-alert-info-border), var(--bb-alert-info-text)),
+);

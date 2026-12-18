@@ -1,0 +1,56 @@
+@use 'variables' as v;
+
+@mixin focus-ring($color: v.$primary) {
+  outline: none;
+  box-shadow: 0 0 0 0.25rem color-mix(in oklab, #{$color} 25%, transparent);
+}
+
+@mixin bs-button-variant($bg, $color, $hover-bg) {
+  background-color: $bg;
+  border-color: $bg;
+  color: $color;
+
+  &:hover:not(:disabled) {
+    background-color: $hover-bg;
+    border-color: $hover-bg;
+  }
+
+  &:focus-visible {
+    @include focus-ring($bg);
+  }
+}
+
+@mixin bs-button-outline-variant($color, $hover-text: v.$white) {
+  background-color: transparent;
+  border-color: $color;
+  color: $color;
+
+  &:hover:not(:disabled) {
+    background-color: $color;
+    border-color: $color;
+    color: $hover-text;
+  }
+
+  &:focus-visible {
+    @include focus-ring($color);
+  }
+}
+
+@mixin bs-alert-variant($bg, $border, $text) {
+  background-color: $bg;
+  border-color: $border;
+  color: $text;
+}
+
+@mixin card-elevation {
+  transition:
+    transform v.$transition-base,
+    box-shadow v.$transition-base,
+    border-color v.$transition-base;
+
+  &:hover {
+    transform: translateY(-2px);
+    box-shadow: v.$shadow-md;
+    border-color: color-mix(in oklab, #{v.$primary} 35%, transparent);
+  }
+}

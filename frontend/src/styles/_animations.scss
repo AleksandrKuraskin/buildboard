@@ -1,0 +1,117 @@
+@use 'variables' as v;
+
+@keyframes bb-shimmer {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+@keyframes bb-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes bb-fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes bb-scale-in {
+  from {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes bb-slide-in-right {
+  from {
+    opacity: 0;
+    transform: translateX(24px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes bb-pulse-dot {
+  0%,
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+  50% {
+    transform: scale(1.25);
+    opacity: 0.7;
+  }
+}
+
+.bb-animate-fade-in {
+  animation: bb-fade-in v.$transition-base both;
+}
+
+.bb-animate-fade-up {
+  animation: bb-fade-up v.$transition-slow both;
+}
+
+.bb-animate-scale-in {
+  animation: bb-scale-in v.$transition-base both;
+}
+
+.bb-animate-toast {
+  animation: bb-slide-in-right v.$transition-base both;
+}
+
+.bb-pulse-dot {
+  animation: bb-pulse-dot 1.8s ease-in-out infinite;
+}
+
+@for $i from 1 through 8 {
+  .bb-stagger-#{$i} {
+    animation-delay: #{$i * 45}ms;
+  }
+}
+
+// Live-DOM route enter transition scoped only to the main content area
+@keyframes bb-route-enter {
+  from {
+    opacity: 0;
+    transform: translateY(20px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.bb-route-enter {
+  animation: bb-route-enter 420ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
