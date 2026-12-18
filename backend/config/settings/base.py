@@ -124,7 +124,7 @@ USE_TZ = True
 STATIC_URL = "static/"
 STATIC_ROOT = BASE_DIR / "staticfiles"
 
-MEDIA_URL = "media/"
+MEDIA_URL = "/media/"
 MEDIA_ROOT = BASE_DIR / "media"
 
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
@@ -169,7 +169,29 @@ GEMINI_MODELS = {
     "filtration": os.environ.get("GEMINI_MODEL_FILTRATION", "gemini-3.5-flash-lite"),
     "notification": os.environ.get("GEMINI_MODEL_NOTIFICATION", "gemini-3.5-flash-lite"),
     "reflink": os.environ.get("GEMINI_MODEL_REFLINK", "gemini-3.5-flash-lite"),
+    "parts_dedup": os.environ.get("GEMINI_MODEL_PARTS_DEDUP", "gemini-3.5-flash-lite"),
     "parts_fetch": os.environ.get("GEMINI_MODEL_PARTS_FETCH", "gemini-3.8-flash"),
     "moderation": os.environ.get("GEMINI_MODEL_MODERATION", "gemini-3.8-flash"),
     "calculator": os.environ.get("GEMINI_MODEL_CALCULATOR", "gemini-4-carbon"),
 }
+
+
+# Parts Fetch Agent background scheduler & DOM crawler configuration
+
+PARTS_FETCH_AUTO_START = os.environ.get("PARTS_FETCH_AUTO_START", "True").lower() == "true"
+PARTS_FETCH_INTERVAL_SECONDS = int(os.environ.get("PARTS_FETCH_INTERVAL_SECONDS", "3600"))
+PARTS_FETCH_STARTUP_DELAY_SECONDS = int(os.environ.get("PARTS_FETCH_STARTUP_DELAY_SECONDS", "5"))
+PARTS_FETCH_MAX_PAGES = int(os.environ.get("PARTS_FETCH_MAX_PAGES", "2"))
+PARTS_FETCH_REQUEST_TIMEOUT = int(os.environ.get("PARTS_FETCH_REQUEST_TIMEOUT", "20"))
+PARTS_FETCH_REQUEST_DELAY = float(os.environ.get("PARTS_FETCH_REQUEST_DELAY", "0.5"))
+PARTS_FETCH_LOCK_FILE = os.environ.get("PARTS_FETCH_LOCK_FILE", "/tmp/buildboard_parts_fetch.lock")
+PARTS_FETCH_LLM_DEDUP = os.environ.get("PARTS_FETCH_LLM_DEDUP", "True").lower() == "true"
+PARTS_FETCH_DETAILS = os.environ.get("PARTS_FETCH_DETAILS", "True").lower() == "true"
+PARTS_FETCH_DETAIL_LIMIT = int(os.environ.get("PARTS_FETCH_DETAIL_LIMIT", "40"))
+PARTS_FETCH_BENCHMARKS = os.environ.get("PARTS_FETCH_BENCHMARKS", "True").lower() == "true"
+PARTS_BENCHMARK_CACHE_FILE = os.environ.get(
+    "PARTS_BENCHMARK_CACHE_FILE", "/tmp/buildboard_benchmarks_cache.json"
+)
+PARTS_FETCH_GENERATE_SUMMARIES = (
+    os.environ.get("PARTS_FETCH_GENERATE_SUMMARIES", "False").lower() == "true"
+)

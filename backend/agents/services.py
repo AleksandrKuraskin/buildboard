@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import logging
 from abc import ABC, abstractmethod
 from decimal import Decimal
 from typing import Any, Callable
 from urllib.parse import quote_plus
 
+from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.contenttypes.models import ContentType
 from django.utils import timezone
@@ -22,8 +24,19 @@ from moderation.services import ban_user, set_content_deleted
 from notifications.services import notify_user
 from parts.models import Part, PartOffer, PriceHistory, Reflink, Retailer
 
-from .llm import LLMClient, build_tool_declaration, get_model_for_agent
+from .benchmarks import BenchmarkEnricher, BenchmarkStats
+from .deduplicator import DeduplicationStats, PartDeduplicator
+from .llm import AIConfigurationError, LLMClient, LLMRequestError, build_tool_declaration, get_model_for_agent
 from .models import AgentRun
+from .normalizer import (
+    RETAILER_IMAGE_PRIORITY,
+    apply_product_details,
+    ensure_polish_retailers,
+    ingest_listings,
+)
+from .retailers import RETAILER_FETCHERS, is_low_res_image_url, resolve_retailer_slugs
+
+logger = logging.getLogger(__name__)
 
 User = get_user_model()
 
@@ -183,25 +196,21 @@ class BaseAgent(ABC):
 
 
 class PartsFetchAgent(BaseAgent):
-    """AI agent that refreshes Polish retailer offers and enriches part summaries."""
+    """Agent that fetches PC parts from Polish retailers, normalizes them into the DB, and enriches summaries."""
 
     agent_name = AgentRun.AgentName.PARTS_FETCH
     system_prompt = (
-        "You are BuildBoard's Parts Fetch AI Agent. Use your tools to ensure all major Polish "
-        "retailers exist, refresh active retailer offers and price history, and write concise "
-        "2-sentence buyer summaries for parts missing an ai_summary. When finished, reply with "
+        "You are BuildBoard's Parts Fetch AI Agent. Use your tools to write concise "
+        "2-sentence buyer summaries for PC parts missing an ai_summary. When finished, reply with "
         "a brief summary of what you updated."
     )
 
-    def _tool_ensure_retailers(self) -> list[dict[str, str]]:
-        result = []
-        for name, slug, base_url in POLISH_RETAILERS:
-            retailer, _ = Retailer.objects.get_or_create(
-                slug=slug,
-                defaults={"name": name, "base_url": base_url, "is_active": True},
-            )
-            result.append({"id": retailer.id, "name": retailer.name, "slug": retailer.slug})
-        return result
+    def _tool_ensure_retailers(self) -> list[dict[str, Any]]:
+        retailers = ensure_polish_retailers()
+        return [
+            {"id": retailer.id, "name": retailer.name, "slug": retailer.slug}
+            for retailer in retailers.values()
+        ]
 
     def _tool_refresh_offers(self) -> dict[str, Any]:
         now = timezone.now()
@@ -262,30 +271,239 @@ class PartsFetchAgent(BaseAgent):
             ),
         }
 
+    def fetch_from_retailers(
+        self,
+        *,
+        retailers: list[str] | None = None,
+        categories: list[str] | None = None,
+        max_pages: int | None = None,
+    ) -> tuple[list[Any], dict[str, int], list[str]]:
+        """Fetch raw PC part listings from all requested Polish retailers."""
+        target_slugs = resolve_retailer_slugs(retailers)
+        all_listings = []
+        per_retailer_counts: dict[str, int] = {}
+        retailer_errors: list[str] = []
+
+        for slug in target_slugs:
+            fetcher_cls = RETAILER_FETCHERS.get(slug)
+            if fetcher_cls is None:
+                continue
+            fetcher = fetcher_cls(max_pages=max_pages)
+            items, errors = fetcher.fetch_all(categories=categories, max_pages=max_pages)
+            per_retailer_counts[slug] = len(items)
+            all_listings.extend(items)
+            retailer_errors.extend(errors)
+
+        return all_listings, per_retailer_counts, retailer_errors
+
+    def enrich_parts_from_product_pages(
+        self,
+        *,
+        retailers: list[str] | None = None,
+        categories: list[str] | None = None,
+        detail_limit: int | None = None,
+    ) -> tuple[int, int, list[str]]:
+        """Visit individual retailer product pages to extract presentation images, ratings, and full specs.
+
+        Prioritizes x-kom offers first (biggest catalog + cleanest presentation images), then falls
+        back to other retailers for parts missing rich specs, high-res images, or ratings.
+
+        Returns (pages_fetched, parts_enriched, errors).
+        """
+        limit = (
+            detail_limit
+            if detail_limit is not None
+            else int(getattr(settings, "PARTS_FETCH_DETAIL_LIMIT", 40))
+        )
+        if limit <= 0:
+            return 0, 0, []
+
+        target_slugs = resolve_retailer_slugs(retailers)
+        qs = (
+            PartOffer.objects.filter(retailer__slug__in=target_slugs)
+            .exclude(product_url="")
+            .select_related("part", "retailer")
+        )
+        if categories:
+            qs = qs.filter(part__category__in=categories)
+
+        # Prioritize offers whose Part needs a better image (non-x-kom or low-res), lacks ratings,
+        # or has sparse specs (< 4 spec keys), always ordering x-kom offers first!
+        candidates: list[tuple[tuple[int, int, int, int], PartOffer]] = []
+        for offer in qs:
+            part = offer.part
+            slug = offer.retailer.slug
+            needs_image = (
+                not part.image_url
+                or is_low_res_image_url(part.image_url)
+                or (slug == "x-kom" and part.image_source != "x-kom")
+            )
+            needs_rating = offer.rating is None
+            needs_specs = len(part.specs or {}) < 4
+            if not (needs_image or needs_rating or needs_specs):
+                continue
+            retailer_prio = RETAILER_IMAGE_PRIORITY.get(slug, 0)
+            priority_key = (
+                -retailer_prio,
+                0 if needs_image else 1,
+                0 if needs_specs else 1,
+                0 if needs_rating else 1,
+            )
+            candidates.append((priority_key, offer))
+
+        candidates.sort(key=lambda pair: pair[0])
+
+        fetchers_cache: dict[str, Any] = {}
+        pages_fetched = 0
+        parts_enriched = 0
+        errors: list[str] = []
+        seen_part_retailer: set[tuple[int, str]] = set()
+
+        for _, offer in candidates[:limit]:
+            slug = offer.retailer.slug
+            key = (offer.part_id, slug)
+            if key in seen_part_retailer:
+                continue
+            seen_part_retailer.add(key)
+
+            fetcher = fetchers_cache.get(slug)
+            if fetcher is None:
+                fetcher_cls = RETAILER_FETCHERS.get(slug)
+                if fetcher_cls is None:
+                    continue
+                fetcher = fetcher_cls()
+                fetchers_cache[slug] = fetcher
+
+            details, err = fetcher.fetch_product_details(offer.product_url)
+            pages_fetched += 1
+            if err:
+                errors.append(err)
+            elif details is not None:
+                if apply_product_details(offer.part, offer, details):
+                    parts_enriched += 1
+
+        return pages_fetched, parts_enriched, errors
+
     def execute(self, **kwargs) -> tuple[int, str, dict]:
-        summary, trace = self.run_agent_loop(
-            "Ensure Polish retailers are registered, refresh all active offers, and generate "
-            "AI summaries for parts missing one."
+        retailers = kwargs.get("retailers")
+        categories = kwargs.get("categories")
+        max_pages = kwargs.get("max_pages")
+        fetch_details = kwargs.get(
+            "fetch_details",
+            getattr(settings, "PARTS_FETCH_DETAILS", True),
         )
-        offers_refreshed = sum(
-            step["result"].get("offers_refreshed", 0)
-            for step in trace
-            if step["tool"] == "refresh_offers" and isinstance(step["result"], dict)
+        detail_limit = kwargs.get("detail_limit")
+        run_dedup = kwargs.get(
+            "run_dedup",
+            getattr(settings, "PARTS_FETCH_LLM_DEDUP", True),
         )
-        summaries_saved = sum(
-            1
-            for step in trace
-            if step["tool"] == "save_part_summary" and isinstance(step["result"], dict) and step["result"].get("updated")
+        run_benchmarks = kwargs.get(
+            "run_benchmarks",
+            getattr(settings, "PARTS_FETCH_BENCHMARKS", True),
         )
-        return (
-            offers_refreshed + summaries_saved,
-            summary,
-            {
-                "offers_refreshed": offers_refreshed,
-                "ai_summaries_generated": summaries_saved,
-                "steps": len(trace),
+        generate_summaries = kwargs.get(
+            "generate_summaries",
+            getattr(settings, "PARTS_FETCH_GENERATE_SUMMARIES", False),
+        )
+
+        # 1. Ensure all 5 Polish retailers exist in DB
+        ensure_polish_retailers()
+
+        # 2. Crawl live listings from DOM/JSON-LD across all 5 Polish retailers (0 LLM cost)
+        raw_listings, per_retailer_counts, retailer_errors = self.fetch_from_retailers(
+            retailers=retailers,
+            categories=categories,
+            max_pages=max_pages,
+        )
+
+        # 3. Deterministic normalization and DB upsert (0 LLM cost)
+        ingestion_stats = ingest_listings(raw_listings)
+
+        # 4. Product detail page enrichment (presentation images prioritizing x-kom, ratings, full specs)
+        detail_pages_fetched = 0
+        detail_parts_enriched = 0
+        detail_errors: list[str] = []
+        if fetch_details:
+            detail_pages_fetched, detail_parts_enriched, detail_errors = (
+                self.enrich_parts_from_product_pages(
+                    retailers=retailers,
+                    categories=categories,
+                    detail_limit=detail_limit,
+                )
+            )
+            retailer_errors.extend(detail_errors)
+
+        # 5. Low-cost LLM deduplication ONLY for ambiguous cross-retailer part clusters
+        dedup_stats = DeduplicationStats(skipped_reason="Disabled.")
+        if run_dedup:
+            dedup_stats = PartDeduplicator().deduplicate()
+
+        # 6. Open-source benchmark enrichment (Geekbench 6 + Blender Open Data + Spec Index; 0 LLM cost)
+        benchmark_stats = BenchmarkStats()
+        if run_benchmarks:
+            benchmark_stats = BenchmarkEnricher().enrich_parts(categories=categories)
+
+        # 7. Optional AI summary enrichment (disabled by default to keep LLM costs low)
+        summaries_saved = 0
+        llm_steps = 0
+        llm_note = ""
+        if generate_summaries and self.llm.is_configured and Part.objects.filter(ai_summary="").exists():
+            try:
+                _, trace = self.run_agent_loop(
+                    "List up to 20 parts missing an ai_summary and save concise 2-sentence buyer summaries for them."
+                )
+                llm_steps = len(trace)
+                summaries_saved = sum(
+                    1
+                    for step in trace
+                    if step["tool"] == "save_part_summary"
+                    and isinstance(step["result"], dict)
+                    and step["result"].get("updated")
+                )
+            except (AIConfigurationError, LLMRequestError) as exc:
+                llm_note = f"AI summary enrichment skipped: {exc}"
+                logger.warning(llm_note)
+
+        items_processed = (
+            ingestion_stats.offers_created
+            + ingestion_stats.offers_updated
+            + detail_parts_enriched
+            + dedup_stats.parts_deleted
+            + benchmark_stats.parts_enriched
+            + summaries_saved
+        )
+        summary = (
+            f"Crawled {len(raw_listings)} listings across {len(per_retailer_counts)} retailers; "
+            f"parts +{ingestion_stats.parts_created}/~{ingestion_stats.parts_updated}, "
+            f"offers +{ingestion_stats.offers_created}/~{ingestion_stats.offers_updated}, "
+            f"details enriched {detail_parts_enriched}/{detail_pages_fetched}, "
+            f"merged {dedup_stats.parts_deleted} duplicates, "
+            f"benchmarks enriched {benchmark_stats.parts_enriched}, "
+            f"price snapshots +{ingestion_stats.price_snapshots_created}."
+        )
+        if summaries_saved:
+            summary += f" AI summaries +{summaries_saved}."
+        if retailer_errors:
+            summary += f" ({len(retailer_errors)} retailer fetch warnings)"
+
+        details: dict[str, Any] = {
+            "per_retailer_fetched": per_retailer_counts,
+            "ingestion": ingestion_stats.to_dict(),
+            "product_details": {
+                "pages_fetched": detail_pages_fetched,
+                "parts_enriched": detail_parts_enriched,
+                "errors": detail_errors[:20],
             },
-        )
+            "deduplication": dedup_stats.to_dict(),
+            "benchmarks": benchmark_stats.to_dict(),
+            "ai_summaries_generated": summaries_saved,
+            "llm_steps": llm_steps,
+            "retailer_errors": retailer_errors[:25],
+        }
+        if llm_note:
+            details["llm_note"] = llm_note
+
+        return items_processed, summary, details
 
 
 class ReflinkAgent(BaseAgent):
@@ -678,6 +896,9 @@ class CalculatorAgent(BaseAgent):
                 "name": f"{o.part.manufacturer} {o.part.name}",
                 "price_pln": float(o.price_pln),
                 "benchmark_score": o.part.benchmark_score,
+                "benchmarks": o.part.benchmarks,
+                "retailer_rating": o.part.retailer_rating,
+                "retailer_rating_count": o.part.retailer_rating_count,
                 "tdp_watts": o.part.tdp_watts,
                 "specs": o.part.specs,
                 "retailer": o.retailer.name,
