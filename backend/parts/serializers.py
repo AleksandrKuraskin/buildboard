@@ -2,7 +2,7 @@
 
 from rest_framework import serializers
 
-from .models import Part, PartOffer, PartReview, Reflink, Retailer
+from .models import MissingPartRequest, Part, PartOffer, PartReview, Reflink, Retailer
 
 
 class RetailerSerializer(serializers.ModelSerializer):
@@ -38,6 +38,9 @@ class PartOfferSerializer(serializers.ModelSerializer):
             "currency",
             "in_stock",
             "product_url",
+            "image_url",
+            "rating",
+            "rating_count",
             "last_fetched_at",
             "reflink",
         ]
@@ -78,13 +81,17 @@ class PartListSerializer(serializers.ModelSerializer):
             "category",
             "manufacturer",
             "model_number",
+            "ean",
             "tdp_watts",
             "benchmark_score",
             "image_url",
+            "image_source",
             "release_year",
             "lowest_price_pln",
             "avg_rating",
             "reviews_count",
+            "retailer_rating",
+            "retailer_rating_count",
         ]
 
 
@@ -95,9 +102,37 @@ class PartDetailSerializer(PartListSerializer):
     class Meta(PartListSerializer.Meta):
         fields = PartListSerializer.Meta.fields + [
             "specs",
+            "benchmarks",
+            "description",
             "ai_summary",
             "offers",
             "reviews",
             "created_at",
             "updated_at",
+        ]
+
+
+class MissingPartRequestSerializer(serializers.ModelSerializer):
+    requested_by_username = serializers.CharField(
+        source="requested_by.username", read_only=True
+    )
+
+    class Meta:
+        model = MissingPartRequest
+        fields = [
+            "id",
+            "part_name",
+            "category",
+            "notes",
+            "status",
+            "requested_by",
+            "requested_by_username",
+            "created_at",
+        ]
+        read_only_fields = [
+            "id",
+            "status",
+            "requested_by",
+            "requested_by_username",
+            "created_at",
         ]

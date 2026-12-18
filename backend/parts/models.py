@@ -45,11 +45,17 @@ class Part(TimeStampedModel):
     category = models.CharField(max_length=32, choices=Category.choices, db_index=True)
     manufacturer = models.CharField(max_length=100, db_index=True)
     model_number = models.CharField(max_length=100, blank=True)
+    ean = models.CharField(max_length=32, blank=True, db_index=True)
     specs = models.JSONField(default=dict, blank=True)
     tdp_watts = models.PositiveIntegerField(null=True, blank=True)
     benchmark_score = models.FloatField(default=0.0, db_index=True)
+    benchmarks = models.JSONField(default=dict, blank=True)
+    retailer_rating = models.FloatField(null=True, blank=True, db_index=True)
+    retailer_rating_count = models.PositiveIntegerField(default=0)
+    description = models.TextField(blank=True)
     ai_summary = models.TextField(blank=True)
-    image_url = models.URLField(blank=True)
+    image_url = models.URLField(max_length=500, blank=True)
+    image_source = models.CharField(max_length=64, blank=True)
     release_year = models.PositiveIntegerField(null=True, blank=True)
 
     class Meta:
@@ -68,6 +74,9 @@ class PartOffer(TimeStampedModel):
     currency = models.CharField(max_length=8, default="PLN")
     in_stock = models.BooleanField(default=True, db_index=True)
     product_url = models.URLField(max_length=500)
+    image_url = models.URLField(max_length=500, blank=True)
+    rating = models.FloatField(null=True, blank=True)
+    rating_count = models.PositiveIntegerField(default=0)
     last_fetched_at = models.DateTimeField(default=timezone.now)
 
     class Meta:
@@ -179,3 +188,39 @@ class PartReview(TimeStampedModel):
 
     def __str__(self) -> str:
         return f"{self.author} rated {self.part.name} ({self.rating}/5)"
+
+
+class MissingPartRequest(TimeStampedModel):
+    """User report informing admins that a PC component is missing from the database."""
+
+    class Status(models.TextChoices):
+        PENDING = "pending", "Pending"
+        ADDED = "added", "Added"
+        DISMISSED = "dismissed", "Dismissed"
+
+    requested_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="missing_part_requests",
+    )
+    part_name = models.CharField(max_length=255)
+    category = models.CharField(
+        max_length=32,
+        choices=Part.Category.choices,
+        default=Part.Category.OTHER,
+    )
+    notes = models.TextField(blank=True)
+    status = models.CharField(
+        max_length=20,
+        choices=Status.choices,
+        default=Status.PENDING,
+        db_index=True,
+    )
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self) -> str:
+        return f"[{self.category}] {self.part_name} ({self.status})"

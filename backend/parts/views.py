@@ -2,6 +2,7 @@
 
 from decimal import Decimal, InvalidOperation
 
+from django.contrib.auth import get_user_model
 from django.db.models import Avg, Count, F, Min, Q
 from django.shortcuts import get_object_or_404
 from rest_framework import permissions, status, viewsets
@@ -13,9 +14,11 @@ from accounts.serializers import CommissionRecordSerializer
 from accounts.services import DEFAULT_CREATOR_SHARE_RATE, record_commission_from_click
 from builds.models import Build
 from core.permissions import CanCreateComments
+from notifications.services import notify_user
 
-from .models import Part, PartReview, Reflink, ReflinkClick, Retailer
+from .models import MissingPartRequest, Part, PartReview, Reflink, ReflinkClick, Retailer
 from .serializers import (
+    MissingPartRequestSerializer,
     PartDetailSerializer,
     PartListSerializer,
     PartReviewSerializer,
@@ -192,3 +195,37 @@ class ReflinkConversionView(APIView):
                 status=status.HTTP_404_NOT_FOUND,
             )
         return Response(CommissionRecordSerializer(record).data, status=status.HTTP_201_CREATED)
+
+
+class MissingPartRequestView(APIView):
+    """Allow authenticated users to inform admins that a part is missing from the database."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        serializer = MissingPartRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        part_name = serializer.validated_data["part_name"].strip()
+        if len(part_name) < 2:
+            return Response(
+                {"detail": "Please enter the name of the missing part."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        req_obj = serializer.save(requested_by=request.user, part_name=part_name)
+
+        User = get_user_model()
+        for admin_user in User.objects.filter(is_staff=True, is_active=True):
+            notify_user(
+                recipient=admin_user,
+                notification_type="system",
+                title=f"Missing part reported: {req_obj.part_name}",
+                message=(
+                    f"{request.user.username} reported a missing {req_obj.get_category_display()} "
+                    f"component: {req_obj.part_name}."
+                ),
+                link="/parts",
+            )
+        return Response(
+            MissingPartRequestSerializer(req_obj).data,
+            status=status.HTTP_201_CREATED,
+        )
