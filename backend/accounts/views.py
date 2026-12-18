@@ -1,11 +1,13 @@
-"""Views for user registration, profile CRUD, flairs, and leaderboards."""
+"""Views for user registration, session auth, profile CRUD, flairs, and leaderboards."""
 
-from django.contrib.auth import get_user_model
+from django.contrib.auth import authenticate, get_user_model, login, logout
 from django.db.models import Q
+from django.middleware.csrf import get_token
 from django.utils import timezone
-from rest_framework import generics, permissions, viewsets
+from rest_framework import generics, permissions, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.response import Response
+from rest_framework.views import APIView
 
 from .models import BanType, CommissionRecord, Flair, UserBan, XPTransaction
 from .serializers import (
@@ -18,6 +20,55 @@ from .serializers import (
 )
 
 User = get_user_model()
+
+
+class CsrfTokenView(APIView):
+    """Issue a CSRF cookie and token for SPA clients."""
+
+    permission_classes = [permissions.AllowAny]
+
+    def get(self, request):
+        return Response({"csrfToken": get_token(request)})
+
+
+class LoginView(APIView):
+    """Authenticate a user with username/password and establish a Django session."""
+
+    permission_classes = [permissions.AllowAny]
+
+    def post(self, request):
+        username = (request.data.get("username") or "").strip()
+        password = request.data.get("password") or ""
+        if not username or not password:
+            return Response(
+                {"detail": "Username and password are required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        user = authenticate(request, username=username, password=password)
+        if user is None:
+            return Response(
+                {"detail": "Invalid username or password."},
+                status=status.HTTP_401_UNAUTHORIZED,
+            )
+        if not user.is_active:
+            return Response(
+                {"detail": "This account is inactive."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        login(request, user)
+        return Response(UserProfileSerializer(user).data, status=status.HTTP_200_OK)
+
+
+class LogoutView(APIView):
+    """End the authenticated user's Django session."""
+
+    permission_classes = [permissions.AllowAny]
+
+    def post(self, request):
+        logout(request)
+        return Response({"detail": "Logged out successfully."}, status=status.HTTP_200_OK)
 
 
 class RegisterView(generics.CreateAPIView):
