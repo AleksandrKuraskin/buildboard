@@ -3,7 +3,8 @@
 import logging
 
 from django.db.models import Count, F, Q
-from rest_framework import permissions, status, viewsets
+from django.utils.text import slugify
+from rest_framework import mixins, permissions, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.response import Response
 
@@ -28,18 +29,65 @@ from .serializers import (
     ThreadDetailSerializer,
     ThreadListSerializer,
 )
+from .services import validate_and_moderate_category
 
 
-class ForumCategoryViewSet(viewsets.ReadOnlyModelViewSet):
-    """List forum categories."""
+class ForumCategoryViewSet(
+    mixins.ListModelMixin,
+    mixins.RetrieveModelMixin,
+    mixins.CreateModelMixin,
+    viewsets.GenericViewSet,
+):
+    """List and create (moderated) forum categories."""
 
     serializer_class = ForumCategorySerializer
-    permission_classes = [permissions.AllowAny]
     lookup_field = "slug"
+
+    def get_permissions(self):
+        if self.action == "create":
+            return [permissions.IsAuthenticated(), CanCreatePosts()]
+        return [permissions.AllowAny()]
 
     def get_queryset(self):
         return ForumCategory.objects.annotate(
             threads_count=Count("threads", filter=Q(threads__is_deleted=False))
+        )
+
+    def create(self, request, *args, **kwargs):
+        name = str(request.data.get("name", "")).strip()
+        description = str(request.data.get("description", "")).strip()
+
+        verdict = validate_and_moderate_category(name, description)
+        if not verdict.get("approved"):
+            if verdict.get("code") == "similar" and verdict.get("similar_category"):
+                similar = verdict["similar_category"]
+                return Response(
+                    {
+                        "detail": verdict["detail"],
+                        "similar_category": ForumCategorySerializer(similar).data,
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
+            return Response(
+                {"detail": verdict["detail"]},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        base_slug = slugify(name) or "category"
+        slug = base_slug
+        counter = 2
+        while ForumCategory.objects.filter(slug=slug).exists():
+            slug = f"{base_slug}-{counter}"
+            counter += 1
+
+        category = ForumCategory.objects.create(
+            name=name,
+            slug=slug,
+            description=description,
+        )
+        return Response(
+            ForumCategorySerializer(category).data,
+            status=status.HTTP_201_CREATED,
         )
 
 
@@ -67,9 +115,12 @@ class ThreadViewSet(viewsets.ModelViewSet):
             )
         )
         category = self.request.query_params.get("category")
+        author = self.request.query_params.get("author")
         search = self.request.query_params.get("search")
         if category:
             qs = qs.filter(category__slug=category)
+        if author:
+            qs = qs.filter(author__username=author)
         if search:
             qs = qs.filter(Q(title__icontains=search) | Q(content__icontains=search))
         return qs
