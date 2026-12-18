@@ -5,14 +5,15 @@ from decimal import Decimal
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 
 from accounts.models import BanType, CommissionRecord
 from accounts.services import record_commission_from_click
-from agents.llm import AIConfigurationError, LLMClient
+from agents.llm import AIConfigurationError, LLMClient, LLMResponse, ToolCall
 from agents.services import (
     CalculatorAgent,
+    FiltrationAgent,
     ModerationAgent,
     NotificationAgent,
     PartsFetchAgent,
@@ -28,22 +29,12 @@ from parts.models import Part, PartOffer, Reflink, Retailer
 User = get_user_model()
 
 
-def _tool_call_msg(call_id: str, name: str, arguments: dict) -> dict:
-    return {
-        "role": "assistant",
-        "content": None,
-        "tool_calls": [
-            {
-                "id": call_id,
-                "type": "function",
-                "function": {"name": name, "arguments": json.dumps(arguments)},
-            }
-        ],
-    }
+def _tool_call_msg(call_id: str, name: str, arguments: dict) -> LLMResponse:
+    return LLMResponse(tool_calls=[ToolCall(id=call_id, name=name, args=arguments)])
 
 
-def _final_msg(content: str) -> dict:
-    return {"role": "assistant", "content": content}
+def _final_msg(content: str) -> LLMResponse:
+    return LLMResponse(text=content)
 
 
 class BuildBoardIntegrationTests(TestCase):
@@ -202,12 +193,12 @@ class BuildBoardIntegrationTests(TestCase):
         )
         self.assertEqual(allowed_reply.status_code, 201)
 
-    @patch.object(LLMClient, "chat")
-    def test_on_the_fly_ai_filtration_and_ai_moderation_agent(self, mock_chat):
+    @patch.object(LLMClient, "generate")
+    def test_on_the_fly_ai_filtration_and_ai_moderation_agent(self, mock_generate):
         category = ForumCategory.objects.create(name="General", slug="general")
 
         # 1) On-the-fly FiltrationAgent LLM response flags the spam thread immediately
-        mock_chat.return_value = _final_msg(
+        mock_generate.return_value = _final_msg(
             json.dumps(
                 {
                     "flagged": True,
@@ -236,7 +227,7 @@ class BuildBoardIntegrationTests(TestCase):
         self.assertEqual(flag.category, ContentFlag.Category.SPAM)
 
         # 2) ModerationAgent LLM uses tools: list_pending_flags -> remove_content -> ban_user(posts)
-        mock_chat.side_effect = [
+        mock_generate.side_effect = [
             _tool_call_msg("c1", "list_pending_flags", {}),
             _tool_call_msg("c2", "remove_content", {"flag_id": flag.id, "reason": "Crypto spam"}),
             _tool_call_msg(
@@ -248,6 +239,7 @@ class BuildBoardIntegrationTests(TestCase):
         ]
         mod_run = ModerationAgent().run()
         self.assertEqual(mod_run.status, "succeeded")
+        self.assertEqual(mod_run.details["model"], "gemini-3.8-flash")
         self.assertEqual(mod_run.details["removed"], 1)
         self.assertEqual(mod_run.details["banned"], 1)
         thread.refresh_from_db()
@@ -312,10 +304,10 @@ class BuildBoardIntegrationTests(TestCase):
         self.assertEqual(rec_b.build, build_b)
         self.assertEqual(CommissionRecord.objects.count(), 2)
 
-    @patch.object(LLMClient, "chat")
-    def test_ai_parts_fetch_reflink_notification_and_calculator_agents(self, mock_chat):
+    @patch.object(LLMClient, "generate")
+    def test_ai_parts_fetch_reflink_notification_and_calculator_agents(self, mock_generate):
         # 1) PartsFetchAgent tool loop
-        mock_chat.side_effect = [
+        mock_generate.side_effect = [
             _tool_call_msg("p1", "ensure_retailers", {}),
             _tool_call_msg("p2", "refresh_offers", {}),
             _tool_call_msg(
@@ -332,7 +324,7 @@ class BuildBoardIntegrationTests(TestCase):
         self.assertIn("AM5", self.cpu.ai_summary)
 
         # 2) ReflinkAgent tool loop
-        mock_chat.side_effect = [
+        mock_generate.side_effect = [
             _tool_call_msg("r1", "list_offers_without_reflinks", {}),
             _tool_call_msg("r2", "create_reflink", {"offer_id": self.cpu_offer.id, "is_valid": True}),
             _tool_call_msg("r3", "create_reflink", {"offer_id": self.gpu_offer.id, "is_valid": True}),
@@ -344,7 +336,7 @@ class BuildBoardIntegrationTests(TestCase):
         self.assertEqual(Reflink.objects.filter(is_valid=True).count(), 2)
 
         # 3) NotificationAgent tool loop
-        mock_chat.side_effect = [
+        mock_generate.side_effect = [
             _tool_call_msg(
                 "n1",
                 "send_notification",
@@ -356,7 +348,7 @@ class BuildBoardIntegrationTests(TestCase):
         self.assertEqual(notif_run.details["sent"], 1)
 
         # 4) CalculatorAgent tool loop via API endpoint
-        mock_chat.side_effect = [
+        mock_generate.side_effect = [
             _tool_call_msg("calc1", "get_available_catalog", {}),
             _final_msg(
                 json.dumps(
@@ -376,6 +368,15 @@ class BuildBoardIntegrationTests(TestCase):
         self.assertEqual(len(calc_resp.data["proposed_parts"]), 2)
         self.assertIn("Ryzen 5 7600", calc_resp.data["rationale"])
 
+    def test_agent_gemini_model_selection_by_use_case(self):
+        self.assertEqual(FiltrationAgent().llm.model, "gemini-3.5-flash-lite")
+        self.assertEqual(NotificationAgent().llm.model, "gemini-3.5-flash-lite")
+        self.assertEqual(ReflinkAgent().llm.model, "gemini-3.5-flash-lite")
+        self.assertEqual(PartsFetchAgent().llm.model, "gemini-3.8-flash")
+        self.assertEqual(ModerationAgent().llm.model, "gemini-3.8-flash")
+        self.assertEqual(CalculatorAgent().llm.model, "gemini-4-carbon")
+
+    @override_settings(GEMINI_API_KEY="")
     def test_calculator_returns_503_when_no_llm_key_configured(self):
         with self.assertRaises(AIConfigurationError):
             CalculatorAgent(llm_client=LLMClient(api_key="")).propose(

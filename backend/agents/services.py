@@ -11,6 +11,8 @@ from urllib.parse import quote_plus
 from django.contrib.auth import get_user_model
 from django.contrib.contenttypes.models import ContentType
 from django.utils import timezone
+from google.genai import types
+from pydantic import BaseModel, Field
 
 from accounts.models import BanType
 from builds.models import Build, BuildComment
@@ -20,7 +22,7 @@ from moderation.services import ban_user, set_content_deleted
 from notifications.services import notify_user
 from parts.models import Part, PartOffer, PriceHistory, Reflink, Retailer
 
-from .llm import LLMClient
+from .llm import LLMClient, build_tool_declaration, get_model_for_agent
 from .models import AgentRun
 
 User = get_user_model()
@@ -34,20 +36,36 @@ POLISH_RETAILERS = [
 ]
 
 
-def _tool_schema(name: str, description: str, properties: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
-    """Build an OpenAI-compatible function tool schema."""
-    return {
-        "type": "function",
-        "function": {
-            "name": name,
-            "description": description,
-            "parameters": {
-                "type": "object",
-                "properties": properties,
-                "required": required or [],
-            },
-        },
-    }
+def _tool_schema(
+    name: str,
+    description: str,
+    properties: dict[str, Any],
+    required: list[str] | None = None,
+) -> types.FunctionDeclaration:
+    """Build a native Gemini FunctionDeclaration."""
+    return build_tool_declaration(
+        name=name,
+        description=description,
+        properties=properties,
+        required=required,
+    )
+
+
+def _to_json_safe_dict(result: Any) -> dict[str, Any]:
+    """Normalize a tool return value into a JSON-serializable dict for Gemini FunctionResponse."""
+    normalized = json.loads(json.dumps(result, default=str))
+    return normalized if isinstance(normalized, dict) else {"result": normalized}
+
+
+class FiltrationVerdict(BaseModel):
+    """Structured output schema enforced by Gemini for FiltrationAgent."""
+
+    flagged: bool = Field(description="Whether the content violates community guidelines.")
+    category: str = Field(
+        description="Violation category: off_topic, vulgar, abusive, political, religious, spam, or other."
+    )
+    reason: str = Field(description="Short explanation of the decision.")
+    confidence: float = Field(ge=0.0, le=1.0, description="Confidence score from 0.0 to 1.0.")
 
 
 def _parse_json_content(content: str) -> dict[str, Any]:
@@ -60,7 +78,7 @@ def _parse_json_content(content: str) -> dict[str, Any]:
 
 
 class BaseAgent(ABC):
-    """Base AI agent with integrated LLM tool-calling loop and AgentRun audit logging."""
+    """Base AI agent with integrated Gemini tool-calling loop and AgentRun audit logging."""
 
     agent_name: str
     system_prompt: str = "You are an autonomous BuildBoard AI agent."
@@ -68,10 +86,10 @@ class BaseAgent(ABC):
     temperature: float = 0.2
 
     def __init__(self, llm_client: LLMClient | None = None):
-        self.llm = llm_client or LLMClient()
+        self.llm = llm_client or LLMClient(model=get_model_for_agent(self.agent_name))
 
-    def get_tools(self) -> dict[str, tuple[dict[str, Any], Callable[..., Any]]]:
-        """Return mapping of tool_name -> (tool_schema, callable_handler)."""
+    def get_tools(self) -> dict[str, tuple[types.FunctionDeclaration, Callable[..., Any]]]:
+        """Return mapping of tool_name -> (FunctionDeclaration, callable_handler)."""
         return {}
 
     def run_agent_loop(
@@ -79,33 +97,48 @@ class BaseAgent(ABC):
         user_prompt: str,
         *,
         json_mode: bool = False,
+        response_schema: Any = None,
     ) -> tuple[str, list[dict[str, Any]]]:
-        """Run the LLM with this agent's tools until it produces a final response."""
+        """Run Gemini with this agent's tools until it produces a final response."""
         tools_map = self.get_tools()
-        tool_schemas = [schema for schema, _ in tools_map.values()] or None
-        messages: list[dict[str, Any]] = [
-            {"role": "system", "content": self.system_prompt},
-            {"role": "user", "content": user_prompt},
+        tool_declarations = [decl for decl, _ in tools_map.values()] or None
+        contents: list[types.Content] = [
+            types.Content(
+                role="user",
+                parts=[types.Part.from_text(text=user_prompt)],
+            )
         ]
         trace: list[dict[str, Any]] = []
 
         for _ in range(self.max_steps):
-            assistant_msg = self.llm.chat(
-                messages=messages,
-                tools=tool_schemas,
+            response = self.llm.generate(
+                contents=contents,
+                system_instruction=self.system_prompt,
+                tools=tool_declarations,
                 temperature=self.temperature,
-                json_mode=json_mode and not tool_schemas,
+                json_mode=json_mode and not tool_declarations,
+                response_schema=response_schema if not tool_declarations else None,
             )
-            messages.append(assistant_msg)
-            tool_calls = assistant_msg.get("tool_calls") or []
-            if not tool_calls:
-                return assistant_msg.get("content") or "", trace
+            if not response.tool_calls:
+                return response.text, trace
 
-            for tc in tool_calls:
-                fn = tc.get("function", {})
-                fn_name = fn.get("name", "")
-                raw_args = fn.get("arguments", "{}")
-                args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
+            if response.raw_content is not None:
+                contents.append(response.raw_content)
+            else:
+                contents.append(
+                    types.Content(
+                        role="model",
+                        parts=[
+                            types.Part.from_function_call(name=tc.name, args=tc.args)
+                            for tc in response.tool_calls
+                        ],
+                    )
+                )
+
+            response_parts: list[types.Part] = []
+            for tc in response.tool_calls:
+                fn_name = tc.name
+                args = tc.args or {}
                 if fn_name not in tools_map:
                     result: Any = {"error": f"Unknown tool '{fn_name}'."}
                 else:
@@ -115,13 +148,14 @@ class BaseAgent(ABC):
                     except Exception as exc:
                         result = {"error": str(exc)}
                 trace.append({"tool": fn_name, "args": args, "result": result})
-                messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tc.get("id", fn_name),
-                        "content": json.dumps(result, default=str),
-                    }
+                response_parts.append(
+                    types.Part.from_function_response(
+                        name=fn_name,
+                        id=tc.id,
+                        response=_to_json_safe_dict(result),
+                    )
                 )
+            contents.append(types.Content(role="user", parts=response_parts))
 
         return "Max agent steps reached.", trace
 
@@ -132,11 +166,11 @@ class BaseAgent(ABC):
             run_log.status = AgentRun.Status.SUCCEEDED
             run_log.items_processed = items_processed
             run_log.summary = summary
-            run_log.details = details
+            run_log.details = {"model": self.llm.model, **details}
         except Exception as exc:
             run_log.status = AgentRun.Status.FAILED
             run_log.summary = str(exc)
-            run_log.details = {"error": repr(exc)}
+            run_log.details = {"model": self.llm.model, "error": repr(exc)}
             raise
         finally:
             run_log.finished_at = timezone.now()
@@ -199,7 +233,7 @@ class PartsFetchAgent(BaseAgent):
         updated = Part.objects.filter(pk=int(part_id)).update(ai_summary=summary.strip())
         return {"part_id": int(part_id), "updated": bool(updated)}
 
-    def get_tools(self) -> dict[str, tuple[dict[str, Any], Callable[..., Any]]]:
+    def get_tools(self) -> dict[str, tuple[types.FunctionDeclaration, Callable[..., Any]]]:
         return {
             "ensure_retailers": (
                 _tool_schema("ensure_retailers", "Ensure all supported Polish retailers exist in DB.", {}),
@@ -302,7 +336,7 @@ class ReflinkAgent(BaseAgent):
         )
         return {"invalidated": count}
 
-    def get_tools(self) -> dict[str, tuple[dict[str, Any], Callable[..., Any]]]:
+    def get_tools(self) -> dict[str, tuple[types.FunctionDeclaration, Callable[..., Any]]]:
         return {
             "list_offers_without_reflinks": (
                 _tool_schema(
@@ -376,7 +410,11 @@ class FiltrationAgent(BaseAgent):
             '"reason": "short explanation", "confidence": 0.0-1.0}.\n\n'
             f"Content:\n{text[:4000]}"
         )
-        raw, _ = self.run_agent_loop(prompt, json_mode=True)
+        raw, _ = self.run_agent_loop(
+            prompt,
+            json_mode=True,
+            response_schema=FiltrationVerdict,
+        )
         ai_result = _parse_json_content(raw)
         if not ai_result.get("flagged"):
             return None
@@ -487,7 +525,7 @@ class ModerationAgent(BaseAgent):
         )
         return {"user_id": target.id, "ban_type": ban_type, "banned": True}
 
-    def get_tools(self) -> dict[str, tuple[dict[str, Any], Callable[..., Any]]]:
+    def get_tools(self) -> dict[str, tuple[types.FunctionDeclaration, Callable[..., Any]]]:
         return {
             "list_pending_flags": (
                 _tool_schema(
@@ -566,7 +604,7 @@ class NotificationAgent(BaseAgent):
         )
         return {"user_id": recipient.id, "sent": bool(created)}
 
-    def get_tools(self) -> dict[str, tuple[dict[str, Any], Callable[..., Any]]]:
+    def get_tools(self) -> dict[str, tuple[types.FunctionDeclaration, Callable[..., Any]]]:
         return {
             "send_notification": (
                 _tool_schema(
@@ -647,7 +685,7 @@ class CalculatorAgent(BaseAgent):
             for o in offers
         ]
 
-    def get_tools(self) -> dict[str, tuple[dict[str, Any], Callable[..., Any]]]:
+    def get_tools(self) -> dict[str, tuple[types.FunctionDeclaration, Callable[..., Any]]]:
         return {
             "get_available_catalog": (
                 _tool_schema(

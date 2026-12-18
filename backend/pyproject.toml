@@ -10,6 +10,7 @@ dependencies = [
     "django>=6.1.4",
     "django-cors-headers>=4.9.0",
     "djangorestframework>=3.18.3",
+    "google-genai>=3.11.1",
     "gunicorn>=27.0.1",
     "python-dotenv>=1.2.4",
     "whitenoise>=6.12.0",

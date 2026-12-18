@@ -155,13 +155,21 @@ REST_FRAMEWORK = {
 CORS_ALLOW_CREDENTIALS = True
 
 
-# AI Agents / LLM Configuration (OpenAI-compatible Chat Completions API)
+# AI Agents / Google Gemini API Configuration (`google-genai` SDK)
 
-LLM_API_KEY = (
-    os.environ.get("LLM_API_KEY", "")
-    or os.environ.get("OPENAI_API_KEY", "")
-    or os.environ.get("GEMINI_API_KEY", "")
-)
-LLM_BASE_URL = os.environ.get("LLM_BASE_URL", "https://api.openai.com/v1")
-LLM_MODEL = os.environ.get("LLM_MODEL", "gpt-4o-mini")
-LLM_TIMEOUT_SECONDS = int(os.environ.get("LLM_TIMEOUT_SECONDS", "25"))
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "") or os.environ.get("GOOGLE_API_KEY", "")
+GEMINI_DEFAULT_MODEL = os.environ.get("GEMINI_DEFAULT_MODEL", "gemini-3.8-flash")
+GEMINI_TIMEOUT_SECONDS = int(os.environ.get("GEMINI_TIMEOUT_SECONDS", "30"))
+
+# Per-agent model selection tailored to latency, cost, and reasoning requirements:
+# - gemini-3.5-flash-lite: ultra-fast, low-cost classification & simple tool calls
+# - gemini-3.8-flash: balanced agentic workhorse for multi-step workflows & moderation
+# - gemini-4-carbon: frontier reasoning for complex multi-constraint PC build optimization
+GEMINI_MODELS = {
+    "filtration": os.environ.get("GEMINI_MODEL_FILTRATION", "gemini-3.5-flash-lite"),
+    "notification": os.environ.get("GEMINI_MODEL_NOTIFICATION", "gemini-3.5-flash-lite"),
+    "reflink": os.environ.get("GEMINI_MODEL_REFLINK", "gemini-3.5-flash-lite"),
+    "parts_fetch": os.environ.get("GEMINI_MODEL_PARTS_FETCH", "gemini-3.8-flash"),
+    "moderation": os.environ.get("GEMINI_MODEL_MODERATION", "gemini-3.8-flash"),
+    "calculator": os.environ.get("GEMINI_MODEL_CALCULATOR", "gemini-4-carbon"),
+}
