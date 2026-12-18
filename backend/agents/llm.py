@@ -24,6 +24,10 @@ class AIConfigurationError(RuntimeError):
 class LLMRequestError(RuntimeError):
     """Raised when the Gemini API returns an error or invalid response."""
 
+    def __init__(self, message: str, *, status_code: int | None = None):
+        super().__init__(message)
+        self.status_code = status_code
+
 
 @dataclass
 class ToolCall:
@@ -149,7 +153,10 @@ class LLMClient:
                 config=config,
             )
         except errors.APIError as exc:
-            raise LLMRequestError(f"Gemini API error ({exc.code}): {exc.message}") from exc
+            raise LLMRequestError(
+                f"Gemini API error ({exc.code}): {exc.message}",
+                status_code=exc.code,
+            ) from exc
         except Exception as exc:
             raise LLMRequestError(f"Gemini request failed: {exc}") from exc
 

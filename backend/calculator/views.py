@@ -1,5 +1,7 @@
 """Views for the AI-powered PC build calculator."""
 
+import logging
+
 from rest_framework import generics, permissions, status
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -9,6 +11,8 @@ from agents.llm import AIConfigurationError, LLMRequestError
 from .models import CalculatorRequest
 from .serializers import CalculatorInputSerializer, CalculatorRequestSerializer
 from .services import propose_optimal_build
+
+logger = logging.getLogger(__name__)
 
 
 class ProposeBuildView(APIView):
@@ -27,9 +31,31 @@ class ProposeBuildView(APIView):
                 use_case=data["use_case"],
                 priorities=data.get("priority_preferences"),
             )
-        except (AIConfigurationError, LLMRequestError) as exc:
+        except AIConfigurationError as exc:
+            logger.error("Calculator AI configuration error: %s", exc)
             return Response(
-                {"detail": str(exc)},
+                {
+                    "detail": (
+                        "The AI build calculator is currently unavailable. "
+                        "Please try again later."
+                    )
+                },
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        except LLMRequestError as exc:
+            logger.warning("Calculator AI request failed: %s", exc)
+            if exc.status_code == 429:
+                detail = (
+                    "The AI build calculator is temporarily busy. "
+                    "Please try again in a few minutes."
+                )
+            else:
+                detail = (
+                    "The AI build calculator is currently unavailable. "
+                    "Please try again later."
+                )
+            return Response(
+                {"detail": detail},
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
 

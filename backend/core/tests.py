@@ -100,6 +100,11 @@ class BuildBoardIntegrationTests(TestCase):
                 "build_parts": [
                     {"part": self.cpu.id, "preferred_offer": self.cpu_offer.id, "quantity": 1},
                     {"part": self.gpu.id, "preferred_offer": self.gpu_offer.id, "quantity": 1},
+                    {"category": "motherboard", "custom_part_name": "MSI B650 Tomahawk", "quantity": 1},
+                    {"category": "ram", "custom_part_name": "32GB DDR5-6000", "quantity": 1},
+                    {"category": "storage", "custom_part_name": "1TB NVMe SSD", "quantity": 1},
+                    {"category": "psu", "custom_part_name": "750W Gold PSU", "quantity": 1},
+                    {"category": "case", "custom_part_name": "Mesh Mid-Tower", "quantity": 1},
                 ],
             },
             format="json",
@@ -304,8 +309,9 @@ class BuildBoardIntegrationTests(TestCase):
         self.assertEqual(rec_b.build, build_b)
         self.assertEqual(CommissionRecord.objects.count(), 2)
 
+    @patch.object(PartsFetchAgent, "fetch_from_retailers", return_value=([], {}, []))
     @patch.object(LLMClient, "generate")
-    def test_ai_parts_fetch_reflink_notification_and_calculator_agents(self, mock_generate):
+    def test_ai_parts_fetch_reflink_notification_and_calculator_agents(self, mock_generate, _mock_fetch):
         # 1) PartsFetchAgent tool loop
         mock_generate.side_effect = [
             _tool_call_msg("p1", "ensure_retailers", {}),
@@ -317,7 +323,7 @@ class BuildBoardIntegrationTests(TestCase):
             ),
             _final_msg("Refreshed Polish retailers, offers, and CPU AI summary."),
         ]
-        fetch_run = PartsFetchAgent().run()
+        fetch_run = PartsFetchAgent().run(generate_summaries=True, run_dedup=False)
         self.assertEqual(fetch_run.status, "succeeded")
         self.assertGreaterEqual(Retailer.objects.count(), 5)
         self.cpu.refresh_from_db()
