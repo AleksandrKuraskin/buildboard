@@ -1,6 +1,7 @@
 import { Component, OnInit, inject, signal } from '@angular/core';
-import { RouterLink } from '@angular/router';
+import { Router, RouterLink } from '@angular/router';
 import { ApiService } from '../../core/services/api.service';
+import { AuthService } from '../../core/services/auth.service';
 import { UserPublic } from '../../core/models/api.models';
 import { BadgeComponent } from '../../shared/components/badge/badge.component';
 import { SkeletonComponent } from '../../shared/components/skeleton/skeleton.component';
@@ -47,6 +48,10 @@ import { EmptyStateComponent } from '../../shared/components/empty-state/empty-s
         icon="leaderboard"
         title="No leaderboard entries yet"
         description="Register, share builds, and join forum discussions to climb the rankings."
+        [actionLabel]="auth.isAuthenticated() ? 'Start a Discussion' : 'Sign in to Join'"
+        [secondaryActionLabel]="auth.isAuthenticated() ? undefined : 'Create an Account'"
+        (action)="promptJoin()"
+        (secondaryAction)="goToRegister()"
       />
     } @else {
       <div class="bs-card bs-table-responsive flex-1">
@@ -103,6 +108,8 @@ import { EmptyStateComponent } from '../../shared/components/empty-state/empty-s
 })
 export class LeaderboardComponent implements OnInit {
   private readonly api = inject(ApiService);
+  protected readonly auth = inject(AuthService);
+  private readonly router = inject(Router);
 
   readonly loading = signal(true);
   readonly sortBy = signal<'xp' | 'builds'>('xp');
@@ -135,5 +142,17 @@ export class LeaderboardComponent implements OnInit {
   onPageChange(nextPage: number): void {
     this.page.set(nextPage);
     this.load();
+  }
+
+  promptJoin(): void {
+    if (this.auth.isAuthenticated()) {
+      this.router.navigate(['/forum'], { queryParams: { new: 1 } });
+    } else {
+      this.router.navigate(['/login'], { queryParams: { next: '/leaderboard' } });
+    }
+  }
+
+  goToRegister(): void {
+    this.router.navigate(['/register'], { queryParams: { next: '/leaderboard' } });
   }
 }

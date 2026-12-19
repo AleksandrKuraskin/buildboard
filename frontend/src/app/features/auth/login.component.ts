@@ -14,6 +14,14 @@ import { AlertComponent } from '../../shared/components/alert/alert.component';
       <div class="bs-card">
         <div class="bs-card-header text-lg">Sign in to BuildBoard</div>
         <div class="bs-card-body">
+          @if (nextUrl() && !error()) {
+            <div class="mb-4">
+              <bb-alert variant="info">
+                Sign in to continue to your requested action.
+              </bb-alert>
+            </div>
+          }
+
           @if (error()) {
             <div class="mb-4">
               <bb-alert variant="danger" [dismissible]="true" (closed)="error.set(null)">
@@ -64,7 +72,13 @@ import { AlertComponent } from '../../shared/components/alert/alert.component';
         </div>
         <div class="bs-card-footer text-sm text-center text-gray-600">
           Don't have an account?
-          <a routerLink="/register" class="text-blue-600 font-medium hover:underline">Register here</a>
+          <a
+            routerLink="/register"
+            [queryParams]="nextUrl() ? { next: nextUrl() } : null"
+            class="text-blue-600 font-medium hover:underline"
+          >
+            Register here
+          </a>
         </div>
       </div>
     </div>
@@ -80,6 +94,7 @@ export class LoginComponent {
   password = '';
   readonly submitting = signal(false);
   readonly error = signal<string | null>(null);
+  readonly nextUrl = signal<string | null>(this.route.snapshot.queryParamMap.get('next'));
 
   submit(): void {
     this.error.set(null);
@@ -88,7 +103,7 @@ export class LoginComponent {
       next: (user) => {
         this.submitting.set(false);
         this.toast.success(`Welcome back, ${user.username}!`);
-        const nextUrl = this.route.snapshot.queryParamMap.get('next') || '/';
+        const nextUrl = this.nextUrl() || '/';
         this.router.navigateByUrl(nextUrl);
       },
       error: (err) => {

@@ -49,10 +49,23 @@ import { Component, EventEmitter, Input, Output } from '@angular/core';
       </div>
       <h3 class="text-lg font-semibold text-gray-900 mb-1">{{ title }}</h3>
       <p class="text-sm text-gray-600 max-w-md mx-auto mb-4">{{ description }}</p>
-      @if (actionLabel) {
-        <button type="button" class="bs-btn bs-btn-primary" (click)="action.emit()">
-          {{ actionLabel }}
-        </button>
+      @if (actionLabel || secondaryActionLabel) {
+        <div class="flex flex-wrap items-center justify-center gap-2">
+          @if (actionLabel) {
+            <button type="button" class="bs-btn bs-btn-primary" (click)="action.emit()">
+              {{ actionLabel }}
+            </button>
+          }
+          @if (secondaryActionLabel) {
+            <button
+              type="button"
+              class="bs-btn bs-btn-outline-secondary"
+              (click)="secondaryAction.emit()"
+            >
+              {{ secondaryActionLabel }}
+            </button>
+          }
+        </div>
       }
     </div>
   `,
@@ -62,5 +75,7 @@ export class EmptyStateComponent {
   @Input() title = 'Nothing here yet';
   @Input() description = 'Try adjusting your filters or create a new item.';
   @Input() actionLabel?: string;
+  @Input() secondaryActionLabel?: string;
   @Output() action = new EventEmitter<void>();
+  @Output() secondaryAction = new EventEmitter<void>();
 }

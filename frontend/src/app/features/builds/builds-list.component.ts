@@ -1,6 +1,6 @@
 import { Component, OnInit, inject, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
-import { RouterLink } from '@angular/router';
+import { Router, RouterLink } from '@angular/router';
 import { DatePipe } from '@angular/common';
 import { ApiService } from '../../core/services/api.service';
 import { AuthService } from '../../core/services/auth.service';
@@ -54,7 +54,13 @@ import { EmptyStateComponent } from '../../shared/components/empty-state/empty-s
         @if (auth.isAuthenticated()) {
           <a routerLink="/builds/new" class="bs-btn bs-btn-primary bs-btn-sm">+ New Build</a>
         } @else {
-          <a routerLink="/login" class="bs-btn bs-btn-outline-primary bs-btn-sm">Sign in to Post</a>
+          <a
+            routerLink="/login"
+            [queryParams]="{ next: '/builds/new' }"
+            class="bs-btn bs-btn-primary bs-btn-sm"
+          >
+            Sign in to Share Build
+          </a>
         }
       </div>
     </div>
@@ -97,14 +103,37 @@ import { EmptyStateComponent } from '../../shared/components/empty-state/empty-s
         [count]="viewMode() === 'grid' ? 6 : 8"
       />
     } @else if (builds().length === 0) {
-      <bb-empty-state
-        class="flex-1 flex flex-col"
-        icon="builds"
-        title="No matching builds found"
-        description="Try clearing your search filters or publish the first build in this category."
-        actionLabel="Reset Filters"
-        (action)="resetFilters()"
-      />
+      @if (hasActiveFilters()) {
+        <bb-empty-state
+          class="flex-1 flex flex-col"
+          icon="builds"
+          title="No matching builds found"
+          description="Try clearing your search filters or publish the first build in this category."
+          actionLabel="Reset Filters"
+          [secondaryActionLabel]="
+            auth.isAuthenticated() ? '+ Create New Build' : 'Sign in to Share a Build'
+          "
+          (action)="resetFilters()"
+          (secondaryAction)="promptCreateBuild()"
+        />
+      } @else {
+        <bb-empty-state
+          class="flex-1 flex flex-col"
+          icon="builds"
+          title="No builds published yet"
+          [description]="
+            auth.isAuthenticated()
+              ? 'Be the first to share your PC build with specs, pricing, and photos.'
+              : 'Sign in to publish the first PC build with specs, pricing, and photos.'
+          "
+          [actionLabel]="
+            auth.isAuthenticated() ? '+ Create New Build' : 'Sign in to Share a Build'
+          "
+          [secondaryActionLabel]="auth.isAuthenticated() ? undefined : 'Create an Account'"
+          (action)="promptCreateBuild()"
+          (secondaryAction)="goToRegister()"
+        />
+      }
     } @else if (viewMode() === 'grid') {
       <div class="flex-1 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 content-start">
         @for (build of builds(); track build.id; let i = $index) {
@@ -187,6 +216,7 @@ import { EmptyStateComponent } from '../../shared/components/empty-state/empty-s
 export class BuildsListComponent implements OnInit {
   private readonly api = inject(ApiService);
   protected readonly auth = inject(AuthService);
+  private readonly router = inject(Router);
 
   readonly loading = signal(true);
   readonly builds = signal<BuildListItem[]>([]);
@@ -224,11 +254,27 @@ export class BuildsListComponent implements OnInit {
     this.loadBuilds();
   }
 
+  hasActiveFilters(): boolean {
+    return Boolean(this.search.trim() || this.useCase);
+  }
+
   resetFilters(): void {
     this.search = '';
     this.useCase = '';
     this.page.set(1);
     this.loadBuilds();
+  }
+
+  promptCreateBuild(): void {
+    if (this.auth.isAuthenticated()) {
+      this.router.navigate(['/builds/new']);
+    } else {
+      this.router.navigate(['/login'], { queryParams: { next: '/builds/new' } });
+    }
+  }
+
+  goToRegister(): void {
+    this.router.navigate(['/register'], { queryParams: { next: '/builds/new' } });
   }
 
   onPageChange(nextPage: number): void {

@@ -1,6 +1,6 @@
 import { Component, OnInit, inject, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
-import { ActivatedRoute, RouterLink } from '@angular/router';
+import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { DatePipe } from '@angular/common';
 import { ApiService } from '../../core/services/api.service';
 import { AuthService } from '../../core/services/auth.service';
@@ -97,7 +97,22 @@ import { AlertComponent } from '../../shared/components/alert/alert.component';
           </div>
         } @else {
           <bb-alert variant="info">
-            <a routerLink="/login" class="font-semibold underline">Sign in</a> to reply to this thread.
+            <a
+              routerLink="/login"
+              [queryParams]="{ next: router.url }"
+              class="font-semibold underline"
+            >
+              Sign in
+            </a>
+            or
+            <a
+              routerLink="/register"
+              [queryParams]="{ next: router.url }"
+              class="font-semibold underline"
+            >
+              create an account
+            </a>
+            to reply to this thread.
           </bb-alert>
         }
       </div>
@@ -106,6 +121,7 @@ import { AlertComponent } from '../../shared/components/alert/alert.component';
 })
 export class ThreadDetailComponent implements OnInit {
   private readonly route = inject(ActivatedRoute);
+  protected readonly router = inject(Router);
   private readonly api = inject(ApiService);
   protected readonly auth = inject(AuthService);
   private readonly toast = inject(ToastService);

@@ -1,4 +1,4 @@
-import { Component, OnInit, inject, signal } from '@angular/core';
+import { Component, OnInit, effect, inject, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { DatePipe } from '@angular/common';
@@ -37,8 +37,6 @@ import { AlertComponent } from '../../shared/components/alert/alert.component';
         <button type="button" class="bs-btn bs-btn-primary bs-btn-sm" (click)="newThreadOpen.set(true)">
           + New Thread
         </button>
-      } @else {
-        <a routerLink="/login" class="bs-btn bs-btn-outline-primary bs-btn-sm">Sign in to Post</a>
       }
     </div>
 
@@ -56,6 +54,14 @@ import { AlertComponent } from '../../shared/components/alert/alert.component';
               >
                 + New
               </button>
+            } @else {
+              <a
+                routerLink="/login"
+                [queryParams]="{ next: '/forum' }"
+                class="text-xs font-semibold text-blue-600 hover:underline"
+              >
+                Sign in
+              </a>
             }
           </div>
           <div class="divide-y divide-gray-100">
@@ -104,12 +110,37 @@ import { AlertComponent } from '../../shared/components/alert/alert.component';
         @if (loading()) {
           <bb-skeleton class="flex-1 flex flex-col" variant="list" [count]="6" />
         } @else if (threads().length === 0) {
-          <bb-empty-state
-            class="flex-1 flex flex-col"
-            icon="forum"
-            title="No threads found"
-            description="Start a discussion or try another category."
-          />
+          @if (hasActiveFilters()) {
+            <bb-empty-state
+              class="flex-1 flex flex-col"
+              icon="forum"
+              title="No matching threads found"
+              description="Try clearing your search or category filter, or start a new discussion."
+              actionLabel="Clear Filters"
+              [secondaryActionLabel]="
+                auth.isAuthenticated() ? '+ Create New Thread' : 'Sign in to Create a Post'
+              "
+              (action)="resetFilters()"
+              (secondaryAction)="promptCreateThread()"
+            />
+          } @else {
+            <bb-empty-state
+              class="flex-1 flex flex-col"
+              icon="forum"
+              title="No threads yet"
+              [description]="
+                auth.isAuthenticated()
+                  ? 'Start the first discussion to ask for build advice, compare parts, or share hardware tips.'
+                  : 'Sign in to create the first thread and kick off the community discussion.'
+              "
+              [actionLabel]="
+                auth.isAuthenticated() ? '+ Create New Thread' : 'Sign in to Create a Post'
+              "
+              [secondaryActionLabel]="auth.isAuthenticated() ? undefined : 'Create an Account'"
+              (action)="promptCreateThread()"
+              (secondaryAction)="goToRegister()"
+            />
+          }
         } @else {
           <div class="bs-card divide-y divide-gray-200 flex-1">
             @for (thread of threads(); track thread.id) {
@@ -338,6 +369,21 @@ export class ForumListComponent implements OnInit {
   newContent = '';
   newCategoryName = '';
   newCategoryDescription = '';
+  private handledNewQueryParam = false;
+
+  constructor() {
+    effect(() => {
+      if (this.handledNewQueryParam || this.auth.isLoading()) return;
+      if (this.route.snapshot.queryParamMap.get('new') !== '1') return;
+
+      this.handledNewQueryParam = true;
+      if (this.auth.isAuthenticated()) {
+        this.newThreadOpen.set(true);
+      } else {
+        this.router.navigate(['/login'], { queryParams: { next: '/forum?new=1' } });
+      }
+    });
+  }
 
   ngOnInit(): void {
     this.api.getForumCategories().subscribe({
@@ -350,10 +396,30 @@ export class ForumListComponent implements OnInit {
         }
       },
     });
-    if (this.route.snapshot.queryParamMap.get('new') === '1' && this.auth.isAuthenticated()) {
-      this.newThreadOpen.set(true);
-    }
     this.loadThreads();
+  }
+
+  hasActiveFilters(): boolean {
+    return Boolean(this.selectedCategory || this.search.trim());
+  }
+
+  resetFilters(): void {
+    this.selectedCategory = '';
+    this.search = '';
+    this.page.set(1);
+    this.loadThreads();
+  }
+
+  promptCreateThread(): void {
+    if (this.auth.isAuthenticated()) {
+      this.newThreadOpen.set(true);
+    } else {
+      this.router.navigate(['/login'], { queryParams: { next: '/forum?new=1' } });
+    }
+  }
+
+  goToRegister(): void {
+    this.router.navigate(['/register'], { queryParams: { next: '/forum?new=1' } });
   }
 
   openNewCategoryModal(): void {

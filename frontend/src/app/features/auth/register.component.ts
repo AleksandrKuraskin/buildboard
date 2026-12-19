@@ -1,6 +1,6 @@
 import { Component, inject, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
-import { Router, RouterLink } from '@angular/router';
+import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { AuthService } from '../../core/services/auth.service';
 import { ToastService } from '../../core/services/toast.service';
 import { AlertComponent } from '../../shared/components/alert/alert.component';
@@ -78,7 +78,13 @@ import { AlertComponent } from '../../shared/components/alert/alert.component';
         </div>
         <div class="bs-card-footer text-sm text-center text-gray-600">
           Already have an account?
-          <a routerLink="/login" class="text-blue-600 font-medium hover:underline">Sign in</a>
+          <a
+            routerLink="/login"
+            [queryParams]="nextUrl() ? { next: nextUrl() } : null"
+            class="text-blue-600 font-medium hover:underline"
+          >
+            Sign in
+          </a>
         </div>
       </div>
     </div>
@@ -87,6 +93,7 @@ import { AlertComponent } from '../../shared/components/alert/alert.component';
 export class RegisterComponent {
   private readonly auth = inject(AuthService);
   private readonly router = inject(Router);
+  private readonly route = inject(ActivatedRoute);
   private readonly toast = inject(ToastService);
 
   username = '';
@@ -94,6 +101,7 @@ export class RegisterComponent {
   password = '';
   readonly submitting = signal(false);
   readonly error = signal<string | null>(null);
+  readonly nextUrl = signal<string | null>(this.route.snapshot.queryParamMap.get('next'));
 
   submit(): void {
     this.error.set(null);
@@ -108,7 +116,7 @@ export class RegisterComponent {
         next: (user) => {
           this.submitting.set(false);
           this.toast.success(`Account created! Welcome, ${user.username}.`);
-          this.router.navigateByUrl('/profile');
+          this.router.navigateByUrl(this.nextUrl() || '/profile');
         },
         error: (err) => {
           this.submitting.set(false);
