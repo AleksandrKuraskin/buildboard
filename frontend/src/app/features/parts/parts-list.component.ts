@@ -129,14 +129,28 @@ const CATEGORIES: Array<{ value: '' | PartCategory; label: string }> = [
             @for (part of parts(); track part.id) {
               <tr>
                 <td>
-                  <a [routerLink]="['/parts', part.slug]" class="font-semibold text-gray-900 hover:text-blue-600">
-                    {{ part.name }}
-                  </a>
-                  <div class="text-xs text-gray-500">
-                    {{ part.manufacturer }}
-                    @if (part.model_number) {
-                      &middot; {{ part.model_number }}
+                  <div class="flex items-center gap-3">
+                    @if (part.image_url && !failedImages().has(part.image_url)) {
+                      <img
+                        [src]="part.image_url"
+                        [alt]="part.name"
+                        referrerpolicy="no-referrer"
+                        loading="lazy"
+                        class="w-10 h-10 rounded border border-gray-200 bg-white object-contain p-0.5 shrink-0"
+                        (error)="markImageFailed(part.image_url)"
+                      />
                     }
+                    <div class="min-w-0">
+                      <a [routerLink]="['/parts', part.slug]" class="font-semibold text-gray-900 hover:text-blue-600">
+                        {{ part.name }}
+                      </a>
+                      <div class="text-xs text-gray-500">
+                        {{ part.manufacturer }}
+                        @if (part.model_number) {
+                          &middot; {{ part.model_number }}
+                        }
+                      </div>
+                    </div>
                   </div>
                 </td>
                 <td><bb-badge variant="secondary">{{ part.category.toUpperCase() }}</bb-badge></td>
@@ -191,6 +205,7 @@ export class PartsListComponent implements OnInit {
   readonly parts = signal<PartListItem[]>([]);
   readonly totalCount = signal(0);
   readonly page = signal(1);
+  readonly failedImages = signal<ReadonlySet<string>>(new Set());
 
   selectedCategory: '' | PartCategory = '';
   search = '';
@@ -252,6 +267,16 @@ export class PartsListComponent implements OnInit {
     if (result === 'limit') {
       this.toast.info(`You can compare up to ${this.compare.maxItems} parts at once.`);
     }
+  }
+
+  markImageFailed(url: string): void {
+    if (!url) return;
+    this.failedImages.update((prev) => {
+      if (prev.has(url)) return prev;
+      const next = new Set(prev);
+      next.add(url);
+      return next;
+    });
   }
 
   goCompare(): void {

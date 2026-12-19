@@ -161,6 +161,7 @@ export interface PartDetail extends PartListItem {
   reviews: PartReview[];
   created_at: string;
   updated_at: string;
+  [key: string]: unknown;
 }
 
 export type BuildUseCase = 'gaming' | 'workstation' | 'office' | 'streaming' | 'budget' | 'custom';
@@ -229,6 +230,7 @@ export interface BuildDetail extends BuildListItem {
   build_parts: BuildPart[];
   images: BuildImage[];
   updated_at: string;
+  [key: string]: unknown;
 }
 
 export interface ForumCategory {
@@ -274,26 +276,62 @@ export interface ThreadDetail extends ThreadListItem {
   updated_at: string;
 }
 
+export interface CalculatorThinkingStep {
+  type: 'thought' | 'tool_call' | 'tool_result' | string;
+  step?: number;
+  content?: string;
+  tool?: string;
+  args?: Record<string, unknown>;
+  result_count?: number;
+}
+
+export interface CalculatorProposedPart {
+  category?: string;
+  part_id?: number;
+  part_name?: string;
+  part_slug?: string;
+  name?: string;
+  slug?: string;
+  title?: string;
+  product_name?: string;
+  model?: string;
+  manufacturer?: string;
+  price_pln?: string | number;
+  price?: string | number;
+  benchmark_score?: number | null;
+  retailer?: string;
+  retailer_name?: string;
+  product_url?: string;
+  reason?: string;
+  part?: number | { id?: number; name?: string; slug?: string; manufacturer?: string } | null;
+  part_detail?: { id?: number; name?: string; slug?: string; manufacturer?: string } | null;
+  [key: string]: unknown;
+}
+
 export interface CalculatorProposal {
   id: number;
   budget_pln: string;
   use_case: string;
   priority_preferences: Record<string, unknown>;
-  proposed_parts: Array<{
-    category?: string;
-    name?: string;
-    slug?: string;
-    price_pln?: string | number;
-    benchmark_score?: number;
-    retailer?: string;
-    reason?: string;
-    [key: string]: unknown;
-  }>;
+  proposed_parts: CalculatorProposedPart[];
   total_price_pln: string;
   estimated_benchmark_score: number;
   rationale: string;
+  thinking_process?: string;
+  thinking_steps?: CalculatorThinkingStep[];
+  thought_process?: string;
+  thoughts?: string;
   created_at: string;
+  [key: string]: unknown;
 }
+
+export type CalculatorStreamEvent =
+  | { kind: 'thought_delta'; step: number; delta: string }
+  | { kind: 'thought'; step: number; content: string }
+  | { kind: 'tool_call'; step: number; tool: string; args?: Record<string, unknown> }
+  | { kind: 'tool_result'; step: number; tool: string; resultCount?: number }
+  | { kind: 'proposal'; proposal: CalculatorProposal }
+  | { kind: 'done' };
 
 export interface NotificationItem {
   id: number;

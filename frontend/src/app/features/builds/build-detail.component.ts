@@ -1,6 +1,6 @@
-import { Component, OnInit, inject, signal } from '@angular/core';
+import { Component, OnInit, computed, inject, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
-import { ActivatedRoute, RouterLink } from '@angular/router';
+import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { DatePipe } from '@angular/common';
 import { ApiService } from '../../core/services/api.service';
 import { AuthService } from '../../core/services/auth.service';
@@ -10,6 +10,34 @@ import { BadgeComponent } from '../../shared/components/badge/badge.component';
 import { SkeletonComponent } from '../../shared/components/skeleton/skeleton.component';
 import { StarRatingComponent } from '../../shared/components/star-rating/star-rating.component';
 import { AlertComponent } from '../../shared/components/alert/alert.component';
+import {
+  FormattedEntry,
+  dedupeUrls,
+  extractImagesFromValue,
+  partitionRecordImagesAndEntries,
+} from '../../shared/utils/item-data.util';
+
+const HANDLED_BUILD_KEYS = new Set([
+  'id',
+  'title',
+  'slug',
+  'author',
+  'author_username',
+  'use_case',
+  'total_price_pln',
+  'is_published',
+  'is_flagged',
+  'views_count',
+  'avg_rating',
+  'ratings_count',
+  'comments_count',
+  'cover_image',
+  'description',
+  'build_parts',
+  'images',
+  'created_at',
+  'updated_at',
+]);
 
 @Component({
   selector: 'bb-build-detail',
@@ -42,21 +70,35 @@ import { AlertComponent } from '../../shared/components/alert/alert.component';
             <div>
               <div class="flex items-center gap-2 flex-wrap mb-2">
                 <bb-badge variant="primary" [pill]="true">{{ build()!.use_case }}</bb-badge>
+                @if (!build()!.is_published) {
+                  <bb-badge variant="secondary" [pill]="true">Draft</bb-badge>
+                }
                 @if (build()!.is_flagged) {
                   <bb-badge variant="warning">Flagged for Review</bb-badge>
                 }
+                <bb-badge variant="light">ID #{{ build()!.id }}</bb-badge>
               </div>
               <h1 class="text-2xl sm:text-3xl font-bold text-gray-900 mb-2">{{ build()!.title }}</h1>
-              <p class="text-sm text-gray-600">
-                By
-                <a
-                  [routerLink]="['/users', build()!.author_username]"
-                  class="font-semibold text-blue-600 hover:underline"
-                >
-                  {{ build()!.author_username }}
-                </a>
-                &middot; {{ build()!.created_at | date: 'mediumDate' }} &middot;
-                {{ build()!.views_count }} views
+              <p class="text-sm text-gray-600 flex items-center flex-wrap gap-x-2 gap-y-1">
+                <span>
+                  By
+                  <a
+                    [routerLink]="['/users', build()!.author_username]"
+                    class="font-semibold text-blue-600 hover:underline"
+                  >
+                    {{ build()!.author_username }}
+                  </a>
+                </span>
+                <span>&middot;</span>
+                <span>Created {{ build()!.created_at | date: 'medium' }}</span>
+                @if (build()!.updated_at) {
+                  <span>&middot;</span>
+                  <span>Updated {{ build()!.updated_at | date: 'medium' }}</span>
+                }
+                <span>&middot;</span>
+                <span>{{ build()!.views_count }} views</span>
+                <span>&middot;</span>
+                <span>{{ build()!.comments_count }} comments</span>
               </p>
             </div>
 
@@ -80,11 +122,17 @@ import { AlertComponent } from '../../shared/components/alert/alert.component';
             </p>
           }
 
-          @if (build()!.images.length > 0) {
+          @if (galleryImages().length > 0) {
             <div class="mt-6 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-              @for (img of build()!.images; track img.id; let idx = $index) {
+              @for (img of galleryImages(); track img.url; let idx = $index) {
                 <figure class="relative rounded-md overflow-hidden border border-gray-200 bg-gray-50">
-                  <img [src]="img.image_url" [alt]="img.caption || build()!.title" class="w-full h-48 object-cover" />
+                  <img
+                    [src]="img.url"
+                    [alt]="img.caption || build()!.title"
+                    referrerpolicy="no-referrer"
+                    class="w-full h-48 object-cover"
+                    (error)="markImageFailed(img.url)"
+                  />
                   @if (idx === 0) {
                     <span class="absolute top-2 left-2 rounded-full bg-blue-600 text-white text-[11px] font-semibold px-2 py-0.5 shadow-sm">
                       ★ Thumbnail
@@ -98,6 +146,43 @@ import { AlertComponent } from '../../shared/components/alert/alert.component';
             </div>
           }
         </div>
+
+        @if (extraDbEntries().length > 0) {
+          <div class="bs-card">
+            <div class="bs-card-header">Additional Build Information</div>
+            <div class="bs-table-responsive">
+              <table class="bs-table">
+                <tbody>
+                  @for (entry of extraDbEntries(); track entry.key) {
+                    <tr>
+                      <td class="font-semibold text-gray-700 w-1/3 align-top">{{ entry.label }}</td>
+                      <td class="text-gray-900">
+                        @if (entry.kind === 'link') {
+                          <a
+                            [href]="entry.href"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            class="text-blue-600 hover:underline break-all"
+                          >
+                            {{ entry.text }}
+                          </a>
+                        } @else if (entry.kind === 'list') {
+                          <div class="flex flex-wrap gap-1.5">
+                            @for (item of entry.items; track $index) {
+                              <bb-badge variant="light">{{ item }}</bb-badge>
+                            }
+                          </div>
+                        } @else {
+                          <span class="whitespace-pre-line break-words">{{ entry.text }}</span>
+                        }
+                      </td>
+                    </tr>
+                  }
+                </tbody>
+              </table>
+            </div>
+          </div>
+        }
 
         <!-- Parts Specs Table -->
         <div class="bs-card">
@@ -126,13 +211,35 @@ import { AlertComponent } from '../../shared/components/alert/alert.component';
                       </td>
                       <td>
                         @if (item.part_detail) {
-                          <a
-                            [routerLink]="['/parts', item.part_detail.slug]"
-                            class="font-semibold text-blue-600 hover:underline"
-                          >
-                            {{ item.part_detail.name }}
-                          </a>
-                          <div class="text-xs text-gray-500">{{ item.part_detail.manufacturer }}</div>
+                          <div class="flex items-center gap-3">
+                            @if (item.part_detail.image_url && !failedImages().has(item.part_detail.image_url)) {
+                              <img
+                                [src]="item.part_detail.image_url"
+                                [alt]="item.part_detail.name"
+                                referrerpolicy="no-referrer"
+                                loading="lazy"
+                                class="w-10 h-10 rounded border border-gray-200 bg-white object-contain p-0.5 shrink-0"
+                                (error)="markImageFailed(item.part_detail.image_url)"
+                              />
+                            }
+                            <div class="min-w-0">
+                              <a
+                                [routerLink]="['/parts', item.part_detail.slug]"
+                                class="font-semibold text-blue-600 hover:underline"
+                              >
+                                {{ item.part_detail.name }}
+                              </a>
+                              <div class="text-xs text-gray-500">
+                                {{ item.part_detail.manufacturer }}
+                                @if (item.part_detail.model_number) {
+                                  &middot; {{ item.part_detail.model_number }}
+                                }
+                                @if (item.part_detail.tdp_watts) {
+                                  &middot; {{ item.part_detail.tdp_watts }}W
+                                }
+                              </div>
+                            </div>
+                          </div>
                         } @else {
                           <div class="flex items-center gap-2">
                             <span class="font-semibold text-gray-900">
@@ -201,7 +308,22 @@ import { AlertComponent } from '../../shared/components/alert/alert.component';
               </form>
             } @else {
               <bb-alert variant="info">
-                <a routerLink="/login" class="font-semibold underline">Sign in</a> to rate this build or leave a comment.
+                <a
+                  routerLink="/login"
+                  [queryParams]="{ next: router.url }"
+                  class="font-semibold underline"
+                >
+                  Sign in
+                </a>
+                or
+                <a
+                  routerLink="/register"
+                  [queryParams]="{ next: router.url }"
+                  class="font-semibold underline"
+                >
+                  create an account
+                </a>
+                to rate this build or leave a comment.
               </bb-alert>
             }
 
@@ -231,6 +353,7 @@ import { AlertComponent } from '../../shared/components/alert/alert.component';
 })
 export class BuildDetailComponent implements OnInit {
   private readonly route = inject(ActivatedRoute);
+  protected readonly router = inject(Router);
   private readonly api = inject(ApiService);
   protected readonly auth = inject(AuthService);
   private readonly toast = inject(ToastService);
@@ -239,8 +362,52 @@ export class BuildDetailComponent implements OnInit {
   readonly build = signal<BuildDetail | null>(null);
   readonly comments = signal<BuildComment[]>([]);
   readonly postingComment = signal(false);
+  readonly failedImages = signal<ReadonlySet<string>>(new Set());
+
+  private readonly parsedExtras = computed<{ images: string[]; entries: FormattedEntry[] }>(() => {
+    const current = this.build();
+    if (!current) return { images: [], entries: [] };
+    return partitionRecordImagesAndEntries(current as Record<string, unknown>, HANDLED_BUILD_KEYS);
+  });
+
+  readonly extraDbEntries = computed(() => this.parsedExtras().entries);
+
+  readonly galleryImages = computed<Array<{ url: string; caption: string }>>(() => {
+    const current = this.build();
+    if (!current) return [];
+    const failed = this.failedImages();
+    const captionByUrl = new Map<string, string>();
+    const rawUrls: string[] = [];
+
+    for (const img of current.images || []) {
+      if (img.image_url) {
+        rawUrls.push(img.image_url);
+        if (img.caption && !captionByUrl.has(img.image_url)) {
+          captionByUrl.set(img.image_url, img.caption);
+        }
+      }
+    }
+    if (current.cover_image) {
+      rawUrls.push(...extractImagesFromValue(current.cover_image, 'cover_image').urls);
+    }
+    rawUrls.push(...this.parsedExtras().images);
+
+    return dedupeUrls(rawUrls)
+      .filter((url) => !failed.has(url))
+      .map((url) => ({ url, caption: captionByUrl.get(url) ?? '' }));
+  });
 
   newComment = '';
+
+  markImageFailed(url: string): void {
+    if (!url) return;
+    this.failedImages.update((prev) => {
+      if (prev.has(url)) return prev;
+      const next = new Set(prev);
+      next.add(url);
+      return next;
+    });
+  }
 
   ngOnInit(): void {
     const slug = this.route.snapshot.paramMap.get('slug') || '';
