@@ -24,6 +24,13 @@ import { ToastService } from '../../../core/services/toast.service';
 
             <nav class="hidden md:flex items-center gap-1 text-sm font-medium">
               <a
+                routerLink="/forum"
+                routerLinkActive="bg-white/15 text-white"
+                class="px-3 py-2 rounded-md text-gray-300 hover:text-white hover:bg-white/10 transition-colors"
+              >
+                Forum
+              </a>
+              <a
                 routerLink="/builds"
                 routerLinkActive="bg-white/15 text-white"
                 class="px-3 py-2 rounded-md text-gray-300 hover:text-white hover:bg-white/10 transition-colors"
@@ -43,13 +50,6 @@ import { ToastService } from '../../../core/services/toast.service';
                 class="px-3 py-2 rounded-md text-gray-300 hover:text-white hover:bg-white/10 transition-colors"
               >
                 Calculator
-              </a>
-              <a
-                routerLink="/forum"
-                routerLinkActive="bg-white/15 text-white"
-                class="px-3 py-2 rounded-md text-gray-300 hover:text-white hover:bg-white/10 transition-colors"
-              >
-                Forum
               </a>
               <a
                 routerLink="/leaderboard"
@@ -112,10 +112,10 @@ import { ToastService } from '../../../core/services/toast.service';
 
       @if (mobileOpen()) {
         <div class="md:hidden border-t border-white/10 bg-gray-800 px-4 py-3 space-y-1 bb-animate-fade-in">
+          <a routerLink="/forum" (click)="mobileOpen.set(false)" class="block px-3 py-2 rounded-md text-gray-200 hover:bg-white/10">Forum</a>
           <a routerLink="/builds" (click)="mobileOpen.set(false)" class="block px-3 py-2 rounded-md text-gray-200 hover:bg-white/10">Builds</a>
           <a routerLink="/parts" (click)="mobileOpen.set(false)" class="block px-3 py-2 rounded-md text-gray-200 hover:bg-white/10">Parts DB</a>
           <a routerLink="/calculator" (click)="mobileOpen.set(false)" class="block px-3 py-2 rounded-md text-gray-200 hover:bg-white/10">Calculator</a>
-          <a routerLink="/forum" (click)="mobileOpen.set(false)" class="block px-3 py-2 rounded-md text-gray-200 hover:bg-white/10">Forum</a>
           <a routerLink="/leaderboard" (click)="mobileOpen.set(false)" class="block px-3 py-2 rounded-md text-gray-200 hover:bg-white/10">Leaderboard</a>
           <div class="pt-2 mt-2 border-t border-white/10 flex flex-wrap gap-2">
             @if (auth.isAuthenticated()) {

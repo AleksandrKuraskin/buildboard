@@ -5,7 +5,7 @@ export const routes: Routes = [
   {
     path: '',
     loadComponent: () => import('./features/home/home.component').then((m) => m.HomeComponent),
-    title: 'BuildBoard — PC Builds Community',
+    title: 'BuildBoard — PC Building Community & Forum',
   },
   {
     path: 'builds',

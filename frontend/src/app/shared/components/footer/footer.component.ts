@@ -20,17 +20,17 @@ import { RouterLink } from '@angular/router';
               BuildBoard
             </a>
             <p class="text-gray-600 max-w-md">
-              Community platform for sharing custom PC builds, comparing hardware prices across Polish
-              retailers, optimizing budgets with the AI Calculator, and discussing hardware.
+              PC hardware community forum for build advice, troubleshooting, custom rig showcases,
+              Polish retailer price comparison, and AI budget planning.
             </p>
           </div>
           <div>
             <h4 class="font-semibold text-gray-900 mb-2">Explore</h4>
             <ul class="space-y-1.5">
+              <li><a routerLink="/forum" class="hover:text-blue-600">Community Forum</a></li>
               <li><a routerLink="/builds" class="hover:text-blue-600">PC Builds</a></li>
               <li><a routerLink="/parts" class="hover:text-blue-600">Parts Database</a></li>
               <li><a routerLink="/calculator" class="hover:text-blue-600">Build Calculator</a></li>
-              <li><a routerLink="/forum" class="hover:text-blue-600">Community Forum</a></li>
             </ul>
           </div>
           <div>
