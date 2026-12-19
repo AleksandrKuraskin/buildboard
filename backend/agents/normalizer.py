@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 from django.utils.text import slugify
+from google.genai import types
+from pydantic import BaseModel, Field
 
 from parts.models import Part, PartOffer, PriceHistory, Retailer
 
+from .llm import AIConfigurationError, LLMClient, LLMRequestError, get_model_for_agent
 from .retailers import (
     RETAILER_FETCHERS,
     ProductDetails,
@@ -27,8 +32,6 @@ logger = logging.getLogger(__name__)
 RETAILER_IMAGE_PRIORITY: dict[str, int] = {
     "x-kom": 100,
     "morele": 60,
-    "mediaexpert": 50,
-    "rtv-euro-agd": 40,
     "mediamarkt": 30,
 }
 
@@ -145,6 +148,9 @@ class IngestionStats:
     offers_updated: int = 0
     price_snapshots_created: int = 0
     skipped: int = 0
+    llm_batches: int = 0
+    llm_normalized: int = 0
+    fallback_normalized: int = 0
 
     def to_dict(self) -> dict[str, int]:
         return {
@@ -156,6 +162,9 @@ class IngestionStats:
             "offers_updated": self.offers_updated,
             "price_snapshots_created": self.price_snapshots_created,
             "skipped": self.skipped,
+            "llm_batches": self.llm_batches,
+            "llm_normalized": self.llm_normalized,
+            "fallback_normalized": self.fallback_normalized,
         }
 
 
@@ -577,8 +586,217 @@ def build_canonical_slug(category: str, manufacturer: str, clean_name: str) -> s
     return slug or slugify(f"{category}-{clean_name}")[:220]
 
 
+class NormalizedSpecsSchema(BaseModel):
+    """Canonical structured PC hardware specifications extracted by the LLM Normalizer Agent."""
+
+    socket: str | None = Field(default=None, description="CPU/Motherboard socket (e.g. AM5, AM4, LGA1700, LGA1851).")
+    cores: int | None = None
+    threads: int | None = None
+    clock_ghz: float | None = Field(default=None, description="Base clock in GHz.")
+    boost_clock_ghz: float | None = Field(default=None, description="Max boost/turbo clock in GHz.")
+    cache_mb: int | None = Field(default=None, description="Total L2+L3 or L3 cache in MB.")
+    vram_gb: int | None = None
+    memory_type: str | None = Field(default=None, description="DDR5, DDR4, GDDR7, GDDR6X, GDDR6, etc.")
+    memory_bus_bit: int | None = None
+    capacity_gb: int | None = Field(default=None, description="Total RAM or Storage capacity in GB (e.g. 2TB -> 2000).")
+    modules: int | None = Field(default=None, description="Number of RAM sticks (e.g. 2 for 2x16GB).")
+    speed_mhz: int | None = Field(default=None, description="RAM speed in MHz / MT/s.")
+    cas_latency: str | None = Field(default=None, description="RAM CAS latency like CL30.")
+    read_speed_mb_s: int | None = None
+    write_speed_mb_s: int | None = None
+    interface: str | None = Field(default=None, description="e.g. M.2 NVMe PCIe 4.0, PCIe 5.0, SATA.")
+    chipset: str | None = None
+    form_factor: str | None = Field(default=None, description="ATX, mATX, Mini-ITX, E-ATX, SFX, etc.")
+    wattage: int | None = Field(default=None, description="PSU wattage in W.")
+    efficiency: str | None = Field(default=None, description="e.g. 80 Plus Gold, 80 Plus Platinum.")
+    modular: str | None = Field(default=None, description="Full, Semi, or Non-modular.")
+    cooling_type: str | None = Field(default=None, description="air or aio.")
+    radiator_mm: int | None = Field(default=None, description="AIO radiator size in mm (240, 280, 360, 420).")
+    length_mm: int | None = None
+    max_gpu_length_mm: int | None = None
+    warranty: str | None = None
+
+
+class NormalizedPartItemSchema(BaseModel):
+    """Single normalized PC component returned by Gemini."""
+
+    index: int = Field(description="Exact 0-based index of the input listing.")
+    valid: bool = Field(default=True, description="False if the item is not a real PC component (e.g. junk/rating).")
+    name: str = Field(
+        description=(
+            "Clean canonical product name WITHOUT manufacturer prefix, WITHOUT Polish category prefix "
+            "(like 'Procesor', 'Karta graficzna'), WITHOUT store fluff ('BOX', 'OEM', 'Tray', 'Srebrny', "
+            "'Czarny' unless part of model name), and WITHOUT trailing comma-separated spec lists. "
+            "Example: 'Ryzen 7 7800X3D', 'GeForce RTX 4070 SUPER Gaming X Slim 12GB'."
+        )
+    )
+    manufacturer: str = Field(description="Canonical brand name (e.g. AMD, Intel, MSI, ASUS, Gigabyte, Corsair, Lexar).")
+    category: str = Field(description="One of: cpu, gpu, motherboard, ram, storage, psu, case, cooling, other.")
+    model_number: str = Field(default="", description="Manufacturer part number / SKU / MPN if present, else empty string.")
+    tdp_watts: int | None = Field(default=None, description="TDP in watts if known from title or specs.")
+    release_year: int | None = Field(default=None, description="Release year (2010-2030) if present.")
+    specs: NormalizedSpecsSchema = Field(default_factory=NormalizedSpecsSchema)
+
+
+class NormalizedPartBatchSchema(BaseModel):
+    """Batch structured output returned by LLMPartNormalizer."""
+
+    items: list[NormalizedPartItemSchema] = Field(default_factory=list)
+
+
+class LLMPartNormalizer:
+    """Gemini-powered batched PC part normalizer using structured Pydantic JSON output.
+
+    Uses a fast, low-cost model (`gemini-3.5-flash-lite` by default via
+    `GEMINI_MODELS['parts_normalize']`) to clean noisy Polish store titles and map
+    heterogeneous retailer specs into a single canonical schema across x-kom, Morele,
+    and MediaMarkt. Automatically falls back to deterministic normalization when
+    `GEMINI_API_KEY` is unconfigured or an API error occurs.
+    """
+
+    SYSTEM_PROMPT = (
+        "You are BuildBoard's PC Hardware Normalization Agent. "
+        "You receive batches of raw PC component listings scraped from Polish retailers "
+        "(x-kom, Morele, MediaMarkt). For each item:\n"
+        "1. Canonicalize `manufacturer` (e.g. AMD, Intel, MSI, ASUS, Gigabyte, Corsair, Kingston, Lexar, Samsung, WD, be quiet!, Endorfy).\n"
+        "2. Produce a clean, cross-retailer canonical `name` WITHOUT the manufacturer prefix, WITHOUT Polish "
+        "category prefixes ('Procesor', 'Karta graficzna', 'Płyta główna', 'Pamięć RAM', 'Dysk SSD', 'Zasilacz', "
+        "'Obudowa', 'Chłodzenie'), WITHOUT trailing retail fluff ('BOX', 'OEM', 'Tray', '8 Core', 'Srebrny'), "
+        "and WITHOUT Morele's comma-separated spec clauses so identical hardware from x-kom, Morele, and MediaMarkt "
+        "gets the exact same canonical name (e.g. 'Ryzen 7 7800X3D', 'MAG B650 TOMAHAWK WIFI', 'NM790 2TB M.2 NVMe').\n"
+        "3. Preserve exact product variant tokens (Ti, SUPER, XT, XTX, X3D, KF, K, F, Pro, Plus, WiFi, DDR4 vs DDR5, capacity).\n"
+        "4. Extract `model_number` (MPN/SKU) and canonical typed `specs` from BOTH the title and `raw_specs`.\n"
+        "5. Return an entry for every input `index`."
+    )
+
+    def __init__(
+        self,
+        llm_client: LLMClient | None = None,
+        *,
+        batch_size: int = 25,
+    ):
+        self.llm = llm_client or LLMClient(model=get_model_for_agent("parts_normalize"))
+        self.batch_size = max(1, int(batch_size))
+
+    @property
+    def is_configured(self) -> bool:
+        return self.llm.is_configured
+
+    def normalize_batch(
+        self,
+        listings: list[RawPartListing],
+    ) -> tuple[dict[int, NormalizedPartData], int]:
+        """Normalize a list of raw listings in LLM batches.
+
+        Returns `(normalized_by_index, llm_batches_executed)`.
+        Any items missing from the LLM response or failed batches are omitted so the caller
+        can cleanly fall back to deterministic normalization for those specific items.
+        """
+        if not listings or not self.is_configured:
+            return {}, 0
+
+        results: dict[int, NormalizedPartData] = {}
+        batches_executed = 0
+
+        for start in range(0, len(listings), self.batch_size):
+            chunk = listings[start : start + self.batch_size]
+            payload = []
+            for offset, raw in enumerate(chunk):
+                idx = start + offset
+                if not raw.raw_name or not is_valid_product_title(raw.raw_name):
+                    continue
+                payload.append(
+                    {
+                        "index": idx,
+                        "retailer": raw.retailer_slug,
+                        "category_hint": raw.category_hint,
+                        "raw_name": raw.raw_name,
+                        "manufacturer": raw.manufacturer,
+                        "model_number": raw.model_number,
+                        "ean": raw.ean,
+                        "raw_specs": raw.raw_specs,
+                    }
+                )
+
+            if not payload:
+                continue
+
+            batches_executed += 1
+            try:
+                response = self.llm.generate(
+                    contents=[
+                        types.Content(
+                            role="user",
+                            parts=[types.Part.from_text(text=json.dumps({"items": payload}, ensure_ascii=False))],
+                        )
+                    ],
+                    system_instruction=self.SYSTEM_PROMPT,
+                    temperature=0.0,
+                    json_mode=True,
+                    response_schema=NormalizedPartBatchSchema,
+                )
+                parsed_batch = NormalizedPartBatchSchema.model_validate_json(response.text)
+            except (AIConfigurationError, LLMRequestError, ValueError) as exc:
+                logger.warning("LLMPartNormalizer batch %d failed (falling back): %s", batches_executed, exc)
+                continue
+
+            for item in parsed_batch.items:
+                if item.index < start or item.index >= start + len(chunk):
+                    continue
+                if not item.valid:
+                    continue
+                raw = listings[item.index]
+                category = item.category.strip().lower()
+                if category not in VALID_CATEGORIES:
+                    category = infer_category(raw.category_hint, raw.raw_name)
+                manufacturer = (item.manufacturer or "").strip()[:100] or detect_manufacturer(
+                    raw.manufacturer, raw.raw_name
+                )
+                clean_name = re.sub(r"\s+", " ", (item.name or "")).strip()[:200]
+                if not clean_name or not is_valid_product_title(clean_name):
+                    continue
+
+                # Build clean canonical specs dict (dropping None values) and preserve gallery images
+                canonical_specs = {
+                    k: v for k, v in item.specs.model_dump().items() if v is not None and v != ""
+                }
+                if raw.gallery_images and len(raw.gallery_images) > 1:
+                    canonical_specs.setdefault("gallery_images", raw.gallery_images[:8])
+
+                tdp_watts = item.tdp_watts
+                if tdp_watts is not None and not (5 <= tdp_watts <= 1500):
+                    tdp_watts = None
+                if tdp_watts is not None:
+                    canonical_specs.setdefault("tdp_watts", tdp_watts)
+
+                release_year = item.release_year or raw.release_year
+                if release_year is not None and not (2010 <= release_year <= 2030):
+                    release_year = None
+
+                slug = build_canonical_slug(category, manufacturer, clean_name)
+                if not slug:
+                    continue
+
+                results[item.index] = NormalizedPartData(
+                    name=clean_name,
+                    slug=slug,
+                    category=category,
+                    manufacturer=manufacturer,
+                    model_number=(item.model_number or raw.model_number or "").strip()[:100],
+                    ean=(raw.ean or "").strip()[:32],
+                    specs=canonical_specs,
+                    tdp_watts=tdp_watts,
+                    image_url=(raw.image_url or "").strip()[:500],
+                    image_source=(raw.retailer_slug or "").strip()[:64] if raw.image_url else "",
+                    description=(raw.description or "").strip()[:2000],
+                    release_year=release_year,
+                )
+
+        return results, batches_executed
+
+
 class PartNormalizer:
-    """Normalizes raw Polish retailer listings into canonical Part records."""
+    """Deterministic fallback normalizer for Polish retailer listings."""
 
     def normalize(self, raw: RawPartListing) -> NormalizedPartData | None:
         raw_name = (raw.raw_name or "").strip()
@@ -806,8 +1024,10 @@ def ingest_listings(
     listings: list[RawPartListing],
     *,
     normalizer: PartNormalizer | None = None,
+    llm_normalizer: LLMPartNormalizer | None = None,
+    use_llm: bool | None = None,
 ) -> IngestionStats:
-    """Normalize raw retailer listings and upsert Part, PartOffer, and PriceHistory rows."""
+    """Normalize raw retailer listings (via batched Gemini agent with deterministic fallback) and upsert DB rows."""
     norm = normalizer or PartNormalizer()
     retailers_by_slug = ensure_polish_retailers()
     stats = IngestionStats(
@@ -816,16 +1036,103 @@ def ingest_listings(
     )
     now = timezone.now()
 
-    for raw in listings:
+    should_use_llm = (
+        use_llm
+        if use_llm is not None
+        else bool(getattr(settings, "PARTS_FETCH_LLM_NORMALIZE", True))
+    )
+
+    # Fast-path lookup: offers already present for exact (retailer_slug, product_url) only need
+    # price/stock/rating refresh and do NOT need to be re-sent to the LLM normalizer.
+    existing_offers_by_key: dict[tuple[str, str], PartOffer] = {}
+    candidate_urls = [raw.product_url[:500] for raw in listings if raw.product_url]
+    if candidate_urls:
+        for existing in PartOffer.objects.filter(product_url__in=candidate_urls).select_related(
+            "part", "retailer"
+        ):
+            existing_offers_by_key[(existing.retailer.slug, existing.product_url)] = existing
+
+    # Collect brand-new listings that need normalization
+    unseen_indices: list[int] = []
+    unseen_listings: list[RawPartListing] = []
+    for idx, raw in enumerate(listings):
+        if raw.retailer_slug not in retailers_by_slug:
+            continue
+        if (raw.retailer_slug, raw.product_url[:500]) in existing_offers_by_key:
+            continue
+        unseen_indices.append(idx)
+        unseen_listings.append(raw)
+
+    llm_normalized_by_orig_idx: dict[int, NormalizedPartData] = {}
+    if should_use_llm and unseen_listings:
+        agent_norm = llm_normalizer or LLMPartNormalizer()
+        if agent_norm.is_configured:
+            batch_results, batch_count = agent_norm.normalize_batch(unseen_listings)
+            stats.llm_batches = batch_count
+            for local_idx, norm_data in batch_results.items():
+                orig_idx = unseen_indices[local_idx]
+                llm_normalized_by_orig_idx[orig_idx] = norm_data
+
+    for idx, raw in enumerate(listings):
         retailer = retailers_by_slug.get(raw.retailer_slug)
         if retailer is None:
             stats.skipped += 1
             continue
 
-        normalized = norm.normalize(raw)
-        if normalized is None:
-            stats.skipped += 1
+        # Fast-path update for already-known (retailer, product_url) offers
+        known_offer = existing_offers_by_key.get((raw.retailer_slug, raw.product_url[:500]))
+        if known_offer is not None:
+            try:
+                with transaction.atomic():
+                    price_changed = known_offer.price_pln != raw.price_pln
+                    known_offer.price_pln = raw.price_pln
+                    known_offer.in_stock = raw.in_stock
+                    offer_update_fields = ["price_pln", "in_stock", "last_fetched_at", "updated_at"]
+                    offer_image_url = (raw.image_url or "").strip()[:500]
+                    if offer_image_url and (
+                        not known_offer.image_url or is_low_res_image_url(known_offer.image_url)
+                    ):
+                        known_offer.image_url = offer_image_url
+                        offer_update_fields.append("image_url")
+                    if raw.rating is not None:
+                        known_offer.rating = raw.rating
+                        known_offer.rating_count = max(known_offer.rating_count, raw.rating_count)
+                        offer_update_fields.extend(["rating", "rating_count"])
+                    known_offer.last_fetched_at = now
+                    known_offer.save(update_fields=list(dict.fromkeys(offer_update_fields)))
+                    stats.offers_updated += 1
+                    if price_changed or not known_offer.price_history.exists():
+                        PriceHistory.objects.create(offer=known_offer, price_pln=known_offer.price_pln)
+                        stats.price_snapshots_created += 1
+
+                    # Upgrade presentation image on parent Part if a better one arrived (e.g. x-kom)
+                    part = known_offer.part
+                    if should_replace_part_image(
+                        part.image_url,
+                        part.image_source,
+                        offer_image_url,
+                        raw.retailer_slug,
+                    ):
+                        part.image_url = offer_image_url
+                        part.image_source = raw.retailer_slug[:64]
+                        part.save(update_fields=["image_url", "image_source", "updated_at"])
+                        stats.parts_updated += 1
+                    if raw.rating is not None:
+                        recompute_part_retailer_rating(part)
+            except Exception as exc:
+                logger.warning("Failed to refresh offer %r from %s: %s", raw.raw_name, raw.retailer_slug, exc)
+                stats.skipped += 1
             continue
+
+        normalized = llm_normalized_by_orig_idx.get(idx)
+        if normalized is not None:
+            stats.llm_normalized += 1
+        else:
+            normalized = norm.normalize(raw)
+            if normalized is None:
+                stats.skipped += 1
+                continue
+            stats.fallback_normalized += 1
 
         try:
             with transaction.atomic():
