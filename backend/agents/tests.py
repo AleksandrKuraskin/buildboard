@@ -27,17 +27,16 @@ from .llm import (
     LLMRequestError,
     build_tool_declaration,
     get_model_for_agent,
+    get_timeout_for_agent,
 )
 from .models import AgentRun
-from .normalizer import PartNormalizer, apply_product_details, ingest_listings
+from .normalizer import LLMPartNormalizer, PartNormalizer, apply_product_details, ingest_listings
 from .retailers import (
     RETAILER_FETCHERS,
-    MediaExpertFetcher,
     MediaMarktFetcher,
     MoreleFetcher,
     ProductDetails,
     RawPartListing,
-    RtvEuroAgdFetcher,
     XKomFetcher,
     is_valid_product_title,
     normalize_rating,
@@ -134,22 +133,54 @@ class GeminiLLMClientTests(TestCase):
     @override_settings(
         GEMINI_DEFAULT_MODEL="gemini-3.8-flash",
         GEMINI_MODELS={"calculator": "gemini-4-carbon", "filtration": "gemini-3.5-flash-lite"},
+        GEMINI_TIMEOUT_SECONDS=90,
+        GEMINI_TIMEOUTS={"calculator": 180},
     )
-    def test_get_model_for_agent_falls_back_to_default(self):
+    def test_get_model_and_timeout_for_agent_falls_back_to_default(self):
         self.assertEqual(get_model_for_agent("calculator"), "gemini-4-carbon")
         self.assertEqual(get_model_for_agent("filtration"), "gemini-3.5-flash-lite")
         self.assertEqual(get_model_for_agent("unknown_agent"), "gemini-3.8-flash")
+        self.assertEqual(get_timeout_for_agent("calculator"), 180)
+        self.assertEqual(get_timeout_for_agent("unknown_agent"), 90)
+
+    @patch("agents.llm.genai.Client")
+    def test_generate_with_include_thoughts_separates_thought_parts_from_answer(self, mock_genai_cls):
+        mock_sdk = MagicMock()
+        mock_genai_cls.return_value = mock_sdk
+
+        raw_content = types.Content(
+            role="model",
+            parts=[
+                types.Part(text="Step 1: compare AM5 CPUs.", thought=True),
+                types.Part(text='{"selected_offer_ids": [1], "rationale": "Great value"}', thought=False),
+            ],
+        )
+        mock_sdk.models.generate_content.return_value = SimpleNamespace(
+            candidates=[SimpleNamespace(content=raw_content)],
+            function_calls=None,
+            text='{"selected_offer_ids": [1], "rationale": "Great value"}',
+        )
+
+        client = LLMClient(api_key="test-key", model="gemini-4-carbon", timeout=180)
+        resp = client.generate(
+            contents=[types.Content(role="user", parts=[types.Part.from_text(text="build")])],
+            include_thoughts=True,
+        )
+        self.assertEqual(resp.thoughts, "Step 1: compare AM5 CPUs.")
+        self.assertEqual(resp.text, '{"selected_offer_ids": [1], "rationale": "Great value"}')
+        cfg = mock_sdk.models.generate_content.call_args.kwargs["config"]
+        self.assertTrue(cfg.thinking_config.include_thoughts)
 
 
 class RetailerFetcherTests(TestCase):
-    def test_all_five_polish_retailers_are_registered(self):
+    def test_all_three_public_polish_retailers_are_registered(self):
         self.assertEqual(
             set(RETAILER_FETCHERS.keys()),
-            {"x-kom", "morele", "rtv-euro-agd", "mediamarkt", "mediaexpert"},
+            {"x-kom", "morele", "mediamarkt"},
         )
         self.assertEqual(
-            resolve_retailer_slugs(["xkom", "morele", "rtvagd", "mediamarkt", "mediaexpert"]),
-            ["x-kom", "morele", "rtv-euro-agd", "mediamarkt", "mediaexpert"],
+            resolve_retailer_slugs(["xkom", "morele", "mediamarkt"]),
+            ["x-kom", "morele", "mediamarkt"],
         )
 
     def test_parse_polish_price_handles_common_formats(self):
@@ -279,16 +310,239 @@ class RetailerFetcherTests(TestCase):
         self.assertTrue(is_valid_product_title("Corsair RM850e 850W"))
 
     def test_fetch_category_handles_http_block_gracefully(self):
-        mock_session = MagicMock()
-        mock_resp = MagicMock()
-        mock_resp.status_code = 403
-        mock_session.get.return_value = mock_resp
+        class _FakeResp:
+            status = 403
 
-        fetcher = MediaExpertFetcher(session=mock_session, request_delay=0, max_pages=1)
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def text(self):
+                return "Forbidden"
+
+        class _FakeSession:
+            def get(self, url):
+                return _FakeResp()
+
+        fetcher = MediaMarktFetcher(session=_FakeSession(), request_delay=0, max_pages=1)
         items, errors = fetcher.fetch_category(Part.Category.CPU)
         self.assertEqual(items, [])
         self.assertEqual(len(errors), 1)
         self.assertIn("HTTP 403", errors[0])
+
+    def test_xkom_dom_extracts_listing_container_cards_and_detail_spec_rows(self):
+        cat_html = """
+        <html><body>
+          <div class="slider">
+            <div data-name="productCard">
+              <a href="/p/999-slider-item.html"><h3>Slider Recommendation CPU</h3></a>
+              <div data-name="productPrice">999,00 zł</div>
+            </div>
+          </div>
+          <div id="listing-container">
+            <div data-name="productCard">
+              <img src="https://cdn.x-kom.pl/i/produkt/product-small,{SEO},2025/10/pr_00.jpg"
+                   srcset="https://cdn.x-kom.pl/i/produkt/product-large,,2025/10/pr_00.jpg 2x" />
+              <a href="/p/1349071-procesor-amd-ryzen-7-7800x3d-tray.html"><h3>AMD Ryzen 7 7800X3D Tray</h3></a>
+              <a href="/p/1349071-procesor-amd-ryzen-7-7800x3d-tray.html#Opinie">5,0 (1890)</a>
+              <ul>
+                <li>Gniazdo procesora: Socket AM5</li>
+                <li>Liczba rdzeni: 8 rdzeni</li>
+              </ul>
+              <div data-name="productPrice">1 319,00 zł</div>
+            </div>
+          </div>
+        </body></html>
+        """
+        fetcher = XKomFetcher(request_delay=0)
+        items = fetcher.parse_page(cat_html, Part.Category.CPU)
+        # Only the card inside #listing-container is selected (slider ignored)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(
+            items[0].product_url,
+            "https://www.x-kom.pl/p/1349071-procesor-amd-ryzen-7-7800x3d-tray.html",
+        )
+        self.assertEqual(items[0].price_pln, Decimal("1319.00"))
+        self.assertEqual(items[0].rating, 5.0)
+        self.assertEqual(items[0].rating_count, 1890)
+        self.assertIn("cdn.x-kom.pl", items[0].image_url)
+        self.assertIn("product-new-big", items[0].image_url)
+        self.assertEqual(items[0].raw_specs["Gniazdo procesora"], "Socket AM5")
+
+        detail_html = """
+        <html><head>
+        <script type="application/ld+json">
+        {
+          "@type": "Product",
+          "brand": {"name": "AMD"},
+          "mpn": "100-000000910",
+          "aggregateRating": {"ratingValue": "4.96", "bestRating": "5", "reviewCount": 1890},
+          "offers": {"price": "1319.00", "availability": "https://schema.org/InStock"}
+        }
+        </script>
+        </head><body>
+          <div id="new_content_desc"><h2>Ryzen 7 7800X3D</h2><p>Gaming CPU with 3D V-Cache technology.</p></div>
+          <div class="parts__RowFeaturesTable-sc-123">
+            <div>Pobór mocy (TDP)</div><div>120 W</div>
+          </div>
+          <div class="parts__RowFeaturesTable-sc-123">
+            <div>Architektura</div><div>Zen 4</div>
+          </div>
+        </body></html>
+        """
+        details = fetcher.parse_product_page(
+            detail_html, "https://www.x-kom.pl/p/1349071-procesor-amd-ryzen-7-7800x3d-tray.html"
+        )
+        self.assertEqual(details.manufacturer, "AMD")
+        self.assertEqual(details.model_number, "100-000000910")
+        self.assertEqual(details.raw_specs["Pobór mocy (TDP)"], "120 W")
+        self.assertEqual(details.raw_specs["Architektura"], "Zen 4")
+        self.assertIn("3D V-Cache", details.description)
+
+    def test_morele_dom_cards_extract_brand_specs_and_enrich_gallery_from_json_ld(self):
+        sample_html = """
+        <html><head>
+        <script type="application/ld+json">
+        {
+          "@context": "https://schema.org",
+          "@type": "ItemList",
+          "itemListElement": [{
+            "@type": "ListItem",
+            "item": {
+              "@type": "Product",
+              "name": "Procesor AMD Ryzen 7 9700X, 3.8 GHz, 32 MB, BOX",
+              "url": "https://www.morele.net/procesor-amd-ryzen-7-9700x-13331758/",
+              "offers": {"@type": "Offer", "price": "1252.85", "priceCurrency": "PLN"},
+              "image": [
+                "https://images.morele.net/i500/13331758_0_i500.jpg",
+                "https://images.morele.net/i500/13331758_1_i500.jpg"
+              ]
+            }
+          }]
+        }
+        </script>
+        </head><body>
+        <div class="product-card" data-testid="product-card">
+          <div class="product-card__name-brand">AMD</div>
+          <a class="product-card__name-link" data-testid="product-link"
+             href="https://www.morele.net/procesor-amd-ryzen-7-9700x-13331758/">
+            Procesor AMD Ryzen 7 9700X, 3.8 GHz, 32 MB, BOX
+          </a>
+          <div class="product-card__price-current" data-testid="product-price-new">1 252,85 zł</div>
+          <ul>
+            <li class="product-card__feature">Typ gniazda: Socket AM5</li>
+            <li class="product-card__feature">Wynik Benchmark: 37399</li>
+          </ul>
+        </div>
+        </body></html>
+        """
+        fetcher = MoreleFetcher(request_delay=0)
+        items = fetcher.parse_page(sample_html, Part.Category.CPU)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].manufacturer, "AMD")
+        self.assertEqual(items[0].price_pln, Decimal("1252.85"))
+        self.assertEqual(items[0].raw_specs["Typ gniazda"], "Socket AM5")
+        self.assertEqual(items[0].raw_specs["Wynik Benchmark"], "37399")
+        self.assertEqual(len(items[0].gallery_images), 2)
+
+    def test_mediamarkt_dom_cards_and_detail_buy_action_parsing(self):
+        cat_html = """
+        <html><body>
+          <article data-test="mms-cofr-product-card">
+            <a data-test="mms-router-link" href="/pl/product/_procesor-amd-ryzen-7-9800x3d-190100257.html">
+              <h3>Procesor AMD Ryzen 7 9800X3D 8 Core 5.2GHz Socket AM5</h3>
+            </a>
+            <img src="https://assets.mmsrg.com/isr/166325/c1/-/ASSET_MP_191257880" />
+            <div data-test="cofr-price mms-price">
+              <div data-test="mms-strike-price-type-lop">Najniższa cena: 2347,97 zł</div>
+              <span>2113,17 zł</span>
+            </div>
+          </article>
+        </body></html>
+        """
+        fetcher = MediaMarktFetcher(request_delay=0)
+        items = fetcher.parse_page(cat_html, Part.Category.CPU)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].price_pln, Decimal("2113.17"))
+        self.assertEqual(
+            items[0].product_url,
+            "https://mediamarkt.pl/pl/product/_procesor-amd-ryzen-7-9800x3d-190100257.html",
+        )
+
+        detail_html = """
+        <html><head>
+        <script type="application/ld+json">
+        {
+          "@context": "https://schema.org/",
+          "@type": "BuyAction",
+          "object": {
+            "@type": "Product",
+            "name": "Procesor AMD Ryzen 7 9800X3D",
+            "brand": {"@type": "Brand", "name": "AMD"},
+            "sku": "190100257",
+            "gtin13": "7301433152896",
+            "image": ["https://assets.mmsrg.com/isr/166325/c1/-/ASSET_MP_191257880/fee_786_587_png"],
+            "offers": [{"@type": "Offer", "price": 2113.17, "availability": "https://schema.org/InStock"}]
+          }
+        }
+        </script>
+        </head><body>
+          <table>
+            <tr><td><span>Gniazdo procesora</span><span>Gniazdo procesora</span></td><td>Socket AM5</td></tr>
+            <tr><td><span>Prędkość procesora</span><span>Prędkość procesora</span></td><td>4.7 GHz</td></tr>
+          </table>
+        </body></html>
+        """
+        details = fetcher.parse_product_page(
+            detail_html,
+            "https://mediamarkt.pl/pl/product/_procesor-amd-ryzen-7-9800x3d-190100257.html",
+        )
+        self.assertEqual(details.manufacturer, "AMD")
+        self.assertEqual(details.ean, "7301433152896")
+        self.assertEqual(details.model_number, "190100257")
+        self.assertEqual(details.price_pln, Decimal("2113.17"))
+        self.assertTrue(details.in_stock)
+        self.assertEqual(details.raw_specs["Gniazdo procesora"], "Socket AM5")
+        self.assertEqual(details.raw_specs["Prędkość procesora"], "4.7 GHz")
+        self.assertEqual(len(details.gallery_images), 1)
+
+    def test_async_fetch_many_product_details_runs_concurrently_with_aiohttp(self):
+        import asyncio
+
+        pages = {
+            "https://www.x-kom.pl/p/1-cpu-a.html": (
+                '<html><body><div class="RowFeaturesTable"><div>TDP</div><div>65 W</div></div></body></html>'
+            ),
+            "https://www.x-kom.pl/p/2-cpu-b.html": (
+                '<html><body><div class="RowFeaturesTable"><div>TDP</div><div>120 W</div></div></body></html>'
+            ),
+        }
+
+        class _FakeResp:
+            def __init__(self, body: str):
+                self.status = 200
+                self._body = body
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def text(self):
+                return self._body
+
+        class _FakeSession:
+            def get(self, url: str):
+                return _FakeResp(pages[url])
+
+        fetcher = XKomFetcher(session=_FakeSession(), request_delay=0, max_concurrency=2)
+        results = asyncio.run(fetcher.fetch_many_product_details_async(list(pages.keys())))
+        self.assertEqual(len(results), 2)
+        self.assertEqual(results[0][1].raw_specs["TDP"], "65 W")
+        self.assertEqual(results[1][1].raw_specs["TDP"], "120 W")
 
 
 class NormalizerAndIngestionTests(TestCase):
@@ -318,16 +572,16 @@ class NormalizerAndIngestionTests(TestCase):
         self.assertEqual(n1.manufacturer, "AMD")
         self.assertEqual(n2.specs.get("clock_ghz"), 4.2)
 
-        stats = ingest_listings([xkom_raw, morele_raw])
+        stats = ingest_listings([xkom_raw, morele_raw], use_llm=False)
         self.assertEqual(stats.parts_created, 1)
         self.assertEqual(stats.offers_created, 2)
         self.assertEqual(stats.price_snapshots_created, 2)
         self.assertEqual(Part.objects.count(), 1)
         self.assertEqual(PartOffer.objects.count(), 2)
-        self.assertEqual(Retailer.objects.count(), 5)
+        self.assertEqual(Retailer.objects.count(), 3)
 
         # Re-ingesting with unchanged price does not duplicate PriceHistory
-        stats_same = ingest_listings([xkom_raw])
+        stats_same = ingest_listings([xkom_raw], use_llm=False)
         self.assertEqual(stats_same.offers_updated, 1)
         self.assertEqual(stats_same.price_snapshots_created, 0)
         self.assertEqual(PriceHistory.objects.count(), 2)
@@ -340,7 +594,7 @@ class NormalizerAndIngestionTests(TestCase):
             price_pln=Decimal("1599.00"),
             product_url="https://www.x-kom.pl/p/1117004-amd-ryzen-7-7800x3d.html",
         )
-        stats_drop = ingest_listings([xkom_cheaper])
+        stats_drop = ingest_listings([xkom_cheaper], use_llm=False)
         self.assertEqual(stats_drop.offers_updated, 1)
         self.assertEqual(stats_drop.price_snapshots_created, 1)
         self.assertEqual(PriceHistory.objects.count(), 3)
@@ -349,11 +603,11 @@ class NormalizerAndIngestionTests(TestCase):
         normalizer = PartNormalizer()
         ram = normalizer.normalize(
             RawPartListing(
-                retailer_slug="rtv-euro-agd",
+                retailer_slug="mediamarkt",
                 raw_name="Pamięć RAM Kingston Fury Beast 32GB (2x16GB) DDR5 6000MHz CL30",
                 category_hint=Part.Category.RAM,
                 price_pln=Decimal("479.00"),
-                product_url="https://www.euro.com.pl/pamieci-ram/kingston-fury.bhtml",
+                product_url="https://mediamarkt.pl/pl/product/kingston-fury.html",
             )
         )
         self.assertEqual(ram.manufacturer, "Kingston")
@@ -362,6 +616,108 @@ class NormalizerAndIngestionTests(TestCase):
         self.assertEqual(ram.specs["modules"], 2)
         self.assertEqual(ram.specs["speed_mhz"], 6000)
         self.assertEqual(ram.specs["cas_latency"], "CL30")
+
+    @patch.object(LLMClient, "generate")
+    def test_llm_normalizer_batches_cross_retailer_listings_and_skips_known_offers(self, mock_generate):
+        mock_generate.return_value = SimpleNamespace(
+            text=(
+                '{"items": ['
+                '{"index": 0, "valid": true, "name": "Ryzen 7 9800X3D", "manufacturer": "AMD", '
+                '"category": "cpu", "model_number": "100-100001084WOF", "tdp_watts": 120, '
+                '"specs": {"socket": "AM5", "cores": 8, "threads": 16, "clock_ghz": 4.7, "boost_clock_ghz": 5.2, "cache_mb": 104}},'
+                '{"index": 1, "valid": true, "name": "Ryzen 7 9800X3D", "manufacturer": "AMD", '
+                '"category": "cpu", "model_number": "100-100001084WOF", "tdp_watts": 120, '
+                '"specs": {"socket": "AM5", "cores": 8, "threads": 16, "clock_ghz": 4.7, "boost_clock_ghz": 5.2, "cache_mb": 104}}'
+                ']}'
+            ),
+            thoughts="",
+            tool_calls=[],
+            raw_content=None,
+        )
+        xkom_item = RawPartListing(
+            retailer_slug="x-kom",
+            raw_name="AMD Ryzen 7 9800X3D Tray",
+            category_hint=Part.Category.CPU,
+            price_pln=Decimal("2099.00"),
+            product_url="https://www.x-kom.pl/p/9800x3d.html",
+        )
+        mm_item = RawPartListing(
+            retailer_slug="mediamarkt",
+            raw_name="Procesor AMD Ryzen 7 9800X3D 8 Core 5.2GHz Socket AM5 Srebrny",
+            category_hint=Part.Category.CPU,
+            price_pln=Decimal("2113.17"),
+            product_url="https://mediamarkt.pl/pl/product/ryzen-7-9800x3d-190100257.html",
+        )
+
+        llm_norm = LLMPartNormalizer(llm_client=LLMClient(api_key="test-key", model="gemini-3.5-flash-lite"))
+        stats = ingest_listings([xkom_item, mm_item], llm_normalizer=llm_norm, use_llm=True)
+
+        self.assertEqual(stats.llm_batches, 1)
+        self.assertEqual(stats.llm_normalized, 2)
+        self.assertEqual(stats.fallback_normalized, 0)
+        # Both noisy titles merged into a single clean canonical Part with 2 offers!
+        self.assertEqual(Part.objects.count(), 1)
+        self.assertEqual(PartOffer.objects.count(), 2)
+        part = Part.objects.first()
+        self.assertEqual(part.name, "Ryzen 7 9800X3D")
+        self.assertEqual(part.tdp_watts, 120)
+        self.assertEqual(part.specs["boost_clock_ghz"], 5.2)
+
+        # Re-ingesting the same URL with a price drop skips calling the LLM completely!
+        mock_generate.reset_mock()
+        xkom_drop = RawPartListing(
+            retailer_slug="x-kom",
+            raw_name="AMD Ryzen 7 9800X3D Tray",
+            category_hint=Part.Category.CPU,
+            price_pln=Decimal("1999.00"),
+            product_url="https://www.x-kom.pl/p/9800x3d.html",
+        )
+        stats_re = ingest_listings([xkom_drop], llm_normalizer=llm_norm, use_llm=True)
+        self.assertEqual(stats_re.llm_batches, 0)
+        self.assertEqual(stats_re.offers_updated, 1)
+        self.assertEqual(stats_re.price_snapshots_created, 1)
+        mock_generate.assert_not_called()
+
+    @patch.object(LLMClient, "generate", side_effect=LLMRequestError("timeout", status_code=504))
+    def test_llm_normalizer_falls_back_gracefully_on_api_error(self, _mock_generate):
+        listing = RawPartListing(
+            retailer_slug="morele",
+            raw_name="Procesor AMD Ryzen 5 7600, 3.8 GHz, 32 MB, BOX",
+            category_hint=Part.Category.CPU,
+            price_pln=Decimal("849.00"),
+            product_url="https://www.morele.net/ryzen-5-7600-12345/",
+        )
+        llm_norm = LLMPartNormalizer(llm_client=LLMClient(api_key="test-key", model="gemini-3.5-flash-lite"))
+        stats = ingest_listings([listing], llm_normalizer=llm_norm, use_llm=True)
+        self.assertEqual(stats.llm_batches, 1)
+        self.assertEqual(stats.llm_normalized, 0)
+        self.assertEqual(stats.fallback_normalized, 1)
+        self.assertEqual(Part.objects.count(), 1)
+
+    def test_calculator_resolve_proposal_validates_schema_and_deduplicates_ids(self):
+        from .services import CalculatorAgent
+
+        retailer = Retailer.objects.create(name="x-kom", slug="x-kom", base_url="https://www.x-kom.pl")
+        cpu = Part.objects.create(
+            name="Ryzen 5 7600",
+            slug="cpu-amd-7600-schema",
+            category=Part.Category.CPU,
+            manufacturer="AMD",
+        )
+        offer = PartOffer.objects.create(
+            part=cpu, retailer=retailer, price_pln=Decimal("849.00"), product_url="https://www.x-kom.pl/p/1.html"
+        )
+        agent = CalculatorAgent(llm_client=LLMClient(api_key="test-key"))
+        proposal = agent._resolve_proposal(
+            f'{{"selected_offer_ids": [{offer.id}, {offer.id}], "rationale": "Balanced AM5 gaming CPU."}}',
+            trace=[],
+            thinking_process="",
+            thinking_steps=[],
+        )
+        self.assertEqual(len(proposal["proposed_parts"]), 1)
+        self.assertEqual(proposal["total_price_pln"], Decimal("849.00"))
+        with self.assertRaises(LLMRequestError):
+            agent._resolve_proposal("not-json", trace=[], thinking_process="", thinking_steps=[])
 
 
 class PartsFetchAgentIntegrationTests(TestCase):
@@ -372,7 +728,7 @@ class PartsFetchAgentIntegrationTests(TestCase):
         PARTS_FETCH_BENCHMARKS=False,
     )
     @patch.object(PartsFetchAgent, "fetch_from_retailers")
-    def test_parts_fetch_agent_ingests_from_all_five_retailers_without_api_key(self, mock_fetch):
+    def test_parts_fetch_agent_ingests_from_all_three_retailers_without_api_key(self, mock_fetch):
         mock_fetch.return_value = (
             [
                 RawPartListing(
@@ -390,38 +746,24 @@ class PartsFetchAgentIntegrationTests(TestCase):
                     product_url="https://www.morele.net/karta-gigabyte-rtx-4070-127890/",
                 ),
                 RawPartListing(
-                    retailer_slug="rtv-euro-agd",
-                    raw_name="Dysk SSD Lexar NM790 2TB M.2 NVMe",
-                    category_hint=Part.Category.STORAGE,
-                    price_pln=Decimal("539.00"),
-                    product_url="https://www.euro.com.pl/dyski-wewnetrzne-ssd/lexar-nm790-2tb.bhtml",
-                ),
-                RawPartListing(
                     retailer_slug="mediamarkt",
                     raw_name="Zasilacz Corsair RM750e 750W 80 Plus Gold ATX 3.0",
                     category_hint=Part.Category.PSU,
                     price_pln=Decimal("449.00"),
                     product_url="https://mediamarkt.pl/pl/product/corsair-rm750e.html",
                 ),
-                RawPartListing(
-                    retailer_slug="mediaexpert",
-                    raw_name="Obudowa Endorfy Regnum 400 Air Midi Tower",
-                    category_hint=Part.Category.CASE,
-                    price_pln=Decimal("329.00"),
-                    product_url="https://www.mediaexpert.pl/komputery-i-tablety/podzespoly-komputerowe/obudowy-komputerowe/endorfy-regnum-400-air",
-                ),
             ],
-            {"x-kom": 1, "morele": 1, "rtv-euro-agd": 1, "mediamarkt": 1, "mediaexpert": 1},
+            {"x-kom": 1, "morele": 1, "mediamarkt": 1},
             [],
         )
 
         run_log = PartsFetchAgent().run()
         self.assertEqual(run_log.status, AgentRun.Status.SUCCEEDED)
-        self.assertEqual(run_log.items_processed, 5)
-        self.assertEqual(Part.objects.count(), 5)
-        self.assertEqual(PartOffer.objects.count(), 5)
-        self.assertEqual(Retailer.objects.count(), 5)
-        self.assertEqual(PriceHistory.objects.count(), 5)
+        self.assertEqual(run_log.items_processed, 3)
+        self.assertEqual(Part.objects.count(), 3)
+        self.assertEqual(PartOffer.objects.count(), 3)
+        self.assertEqual(Retailer.objects.count(), 3)
+        self.assertEqual(PriceHistory.objects.count(), 3)
 
     @override_settings(
         GEMINI_API_KEY="",
@@ -600,7 +942,7 @@ class PresentationImageAndRatingsTests(TestCase):
         )
 
         # Ingest Morele first, then x-kom -> x-kom presentation image must override Morele's!
-        ingest_listings([morele_listing, xkom_listing])
+        ingest_listings([morele_listing, xkom_listing], use_llm=False)
         part = Part.objects.get(slug="cpu-amd-ryzen-7-7800x3d")
         self.assertEqual(part.image_source, "x-kom")
         self.assertIn("cdn.x-kom.pl", part.image_url)
@@ -609,7 +951,7 @@ class PresentationImageAndRatingsTests(TestCase):
         self.assertEqual(part.retailer_rating_count, 400)
 
         # Re-ingesting Morele must NOT overwrite x-kom's presentation image
-        ingest_listings([morele_listing])
+        ingest_listings([morele_listing], use_llm=False)
         part.refresh_from_db()
         self.assertEqual(part.image_source, "x-kom")
         self.assertIn("cdn.x-kom.pl", part.image_url)

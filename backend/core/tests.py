@@ -325,7 +325,7 @@ class BuildBoardIntegrationTests(TestCase):
         ]
         fetch_run = PartsFetchAgent().run(generate_summaries=True, run_dedup=False)
         self.assertEqual(fetch_run.status, "succeeded")
-        self.assertGreaterEqual(Retailer.objects.count(), 5)
+        self.assertGreaterEqual(Retailer.objects.count(), 3)
         self.cpu.refresh_from_db()
         self.assertIn("AM5", self.cpu.ai_summary)
 
