@@ -33,6 +33,8 @@ class CalculatorRequest(TimeStampedModel):
     total_price_pln = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal("0.00"))
     estimated_benchmark_score = models.FloatField(default=0.0)
     rationale = models.TextField(blank=True)
+    thinking_process = models.TextField(blank=True)
+    thinking_steps = models.JSONField(default=list, blank=True)
 
     class Meta:
         ordering = ["-created_at"]

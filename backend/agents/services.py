@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
 from decimal import Decimal
 from typing import Any, Callable
 from urllib.parse import quote_plus
+
+import aiohttp
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
@@ -26,7 +30,14 @@ from parts.models import Part, PartOffer, PriceHistory, Reflink, Retailer
 
 from .benchmarks import BenchmarkEnricher, BenchmarkStats
 from .deduplicator import DeduplicationStats, PartDeduplicator
-from .llm import AIConfigurationError, LLMClient, LLMRequestError, build_tool_declaration, get_model_for_agent
+from .llm import (
+    AIConfigurationError,
+    LLMClient,
+    LLMRequestError,
+    build_tool_declaration,
+    get_model_for_agent,
+    get_timeout_for_agent,
+)
 from .models import AgentRun
 from .normalizer import (
     RETAILER_IMAGE_PRIORITY,
@@ -34,7 +45,12 @@ from .normalizer import (
     ensure_polish_retailers,
     ingest_listings,
 )
-from .retailers import RETAILER_FETCHERS, is_low_res_image_url, resolve_retailer_slugs
+from .retailers import (
+    DEFAULT_HEADERS,
+    RETAILER_FETCHERS,
+    is_low_res_image_url,
+    resolve_retailer_slugs,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -43,9 +59,7 @@ User = get_user_model()
 POLISH_RETAILERS = [
     ("x-kom", "x-kom", "https://www.x-kom.pl"),
     ("Morele", "morele", "https://www.morele.net"),
-    ("RTV Euro AGD", "rtv-euro-agd", "https://www.euro.com.pl"),
     ("MediaMarkt", "mediamarkt", "https://mediamarkt.pl"),
-    ("MediaExpert", "mediaexpert", "https://www.mediaexpert.pl"),
 ]
 
 
@@ -99,20 +113,28 @@ class BaseAgent(ABC):
     temperature: float = 0.2
 
     def __init__(self, llm_client: LLMClient | None = None):
-        self.llm = llm_client or LLMClient(model=get_model_for_agent(self.agent_name))
+        self.llm = llm_client or LLMClient(
+            model=get_model_for_agent(self.agent_name),
+            timeout=get_timeout_for_agent(self.agent_name),
+        )
+        self.last_thoughts: str = ""
+        self.last_thinking_steps: list[dict[str, Any]] = []
 
     def get_tools(self) -> dict[str, tuple[types.FunctionDeclaration, Callable[..., Any]]]:
         """Return mapping of tool_name -> (FunctionDeclaration, callable_handler)."""
         return {}
 
-    def run_agent_loop(
+    def iter_agent_loop(
         self,
         user_prompt: str,
         *,
         json_mode: bool = False,
         response_schema: Any = None,
-    ) -> tuple[str, list[dict[str, Any]]]:
-        """Run Gemini with this agent's tools until it produces a final response."""
+        include_thoughts: bool = False,
+        thinking_level: str | None = None,
+        stream: bool = False,
+    ) -> Iterator[dict[str, Any]]:
+        """Run Gemini with tools, yielding thought & tool events and ending with a `final` event."""
         tools_map = self.get_tools()
         tool_declarations = [decl for decl, _ in tools_map.values()] or None
         contents: list[types.Content] = [
@@ -122,18 +144,53 @@ class BaseAgent(ABC):
             )
         ]
         trace: list[dict[str, Any]] = []
+        thought_blocks: list[str] = []
+        thinking_steps: list[dict[str, Any]] = []
 
-        for _ in range(self.max_steps):
-            response = self.llm.generate(
-                contents=contents,
-                system_instruction=self.system_prompt,
-                tools=tool_declarations,
-                temperature=self.temperature,
-                json_mode=json_mode and not tool_declarations,
-                response_schema=response_schema if not tool_declarations else None,
-            )
+        for step_idx in range(1, self.max_steps + 1):
+            gen_kwargs: dict[str, Any] = {
+                "contents": contents,
+                "system_instruction": self.system_prompt,
+                "tools": tool_declarations,
+                "temperature": self.temperature,
+                "json_mode": json_mode and not tool_declarations,
+                "response_schema": response_schema if not tool_declarations else None,
+            }
+            if include_thoughts:
+                gen_kwargs["include_thoughts"] = True
+            if thinking_level:
+                gen_kwargs["thinking_level"] = thinking_level
+
+            if stream:
+                response = None
+                for evt_type, payload in self.llm.generate_stream(**gen_kwargs):
+                    if evt_type == "thought":
+                        yield {"type": "thought_delta", "step": step_idx, "delta": payload}
+                    elif evt_type == "final":
+                        response = payload
+                if response is None:
+                    raise LLMRequestError("Gemini stream ended without a final response.")
+            else:
+                response = self.llm.generate(**gen_kwargs)
+
+            if getattr(response, "thoughts", ""):
+                thought_text = response.thoughts.strip()
+                thought_blocks.append(thought_text)
+                step_entry = {"type": "thought", "step": step_idx, "content": thought_text}
+                thinking_steps.append(step_entry)
+                yield step_entry
+
             if not response.tool_calls:
-                return response.text, trace
+                self.last_thoughts = "\n\n".join(thought_blocks)
+                self.last_thinking_steps = thinking_steps
+                yield {
+                    "type": "final",
+                    "text": response.text,
+                    "trace": trace,
+                    "thinking_process": self.last_thoughts,
+                    "thinking_steps": thinking_steps,
+                }
+                return
 
             if response.raw_content is not None:
                 contents.append(response.raw_content)
@@ -152,6 +209,7 @@ class BaseAgent(ABC):
             for tc in response.tool_calls:
                 fn_name = tc.name
                 args = tc.args or {}
+                yield {"type": "tool_call", "step": step_idx, "tool": fn_name, "args": args}
                 if fn_name not in tools_map:
                     result: Any = {"error": f"Unknown tool '{fn_name}'."}
                 else:
@@ -159,8 +217,21 @@ class BaseAgent(ABC):
                     try:
                         result = handler(**args)
                     except Exception as exc:
+                        logger.warning("Agent %s tool '%s' failed: %s", self.agent_name, fn_name, exc)
                         result = {"error": str(exc)}
                 trace.append({"tool": fn_name, "args": args, "result": result})
+                result_summary: dict[str, Any] = {
+                    "type": "tool_result",
+                    "step": step_idx,
+                    "tool": fn_name,
+                    "args": args,
+                }
+                if isinstance(result, list):
+                    result_summary["result_count"] = len(result)
+                elif isinstance(result, dict) and "error" in result:
+                    result_summary["error"] = result["error"]
+                thinking_steps.append(result_summary)
+                yield result_summary
                 response_parts.append(
                     types.Part.from_function_response(
                         name=fn_name,
@@ -170,7 +241,40 @@ class BaseAgent(ABC):
                 )
             contents.append(types.Content(role="user", parts=response_parts))
 
-        return "Max agent steps reached.", trace
+        self.last_thoughts = "\n\n".join(thought_blocks)
+        self.last_thinking_steps = thinking_steps
+        yield {
+            "type": "final",
+            "text": "Max agent steps reached.",
+            "trace": trace,
+            "thinking_process": self.last_thoughts,
+            "thinking_steps": thinking_steps,
+        }
+
+    def run_agent_loop(
+        self,
+        user_prompt: str,
+        *,
+        json_mode: bool = False,
+        response_schema: Any = None,
+        include_thoughts: bool = False,
+        thinking_level: str | None = None,
+    ) -> tuple[str, list[dict[str, Any]]]:
+        """Run Gemini with this agent's tools until it produces a final response."""
+        final_text = "Max agent steps reached."
+        trace: list[dict[str, Any]] = []
+        for event in self.iter_agent_loop(
+            user_prompt,
+            json_mode=json_mode,
+            response_schema=response_schema,
+            include_thoughts=include_thoughts,
+            thinking_level=thinking_level,
+            stream=False,
+        ):
+            if event["type"] == "final":
+                final_text = event["text"]
+                trace = event["trace"]
+        return final_text, trace
 
     def run(self, **kwargs) -> AgentRun:
         run_log = AgentRun.objects.create(agent_name=self.agent_name, status=AgentRun.Status.RUNNING)
@@ -271,6 +375,51 @@ class PartsFetchAgent(BaseAgent):
             ),
         }
 
+    async def fetch_from_retailers_async(
+        self,
+        *,
+        retailers: list[str] | None = None,
+        categories: list[str] | None = None,
+        max_pages: int | None = None,
+    ) -> tuple[list[Any], dict[str, int], list[str]]:
+        """Concurrently fetch raw PC part listings from all requested Polish retailers via aiohttp."""
+        target_slugs = resolve_retailer_slugs(retailers)
+        timeout_seconds = int(getattr(settings, "PARTS_FETCH_REQUEST_TIMEOUT", 20))
+
+        async def _fetch_retailer(
+            slug: str,
+            session: aiohttp.ClientSession,
+        ) -> tuple[str, list[Any], list[str]]:
+            fetcher_cls = RETAILER_FETCHERS.get(slug)
+            if fetcher_cls is None:
+                return slug, [], []
+            fetcher = fetcher_cls(max_pages=max_pages)
+            items, errors = await fetcher.fetch_all_async(
+                categories=categories,
+                max_pages=max_pages,
+                session=session,
+            )
+            return slug, items, errors
+
+        async with aiohttp.ClientSession(
+            headers=DEFAULT_HEADERS,
+            timeout=aiohttp.ClientTimeout(total=timeout_seconds),
+        ) as session:
+            results = await asyncio.gather(
+                *(_fetch_retailer(slug, session) for slug in target_slugs)
+            )
+
+        all_listings: list[Any] = []
+        per_retailer_counts: dict[str, int] = {}
+        retailer_errors: list[str] = []
+        for slug, items, errors in results:
+            if slug in RETAILER_FETCHERS:
+                per_retailer_counts[slug] = len(items)
+            all_listings.extend(items)
+            retailer_errors.extend(errors)
+
+        return all_listings, per_retailer_counts, retailer_errors
+
     def fetch_from_retailers(
         self,
         *,
@@ -278,23 +427,14 @@ class PartsFetchAgent(BaseAgent):
         categories: list[str] | None = None,
         max_pages: int | None = None,
     ) -> tuple[list[Any], dict[str, int], list[str]]:
-        """Fetch raw PC part listings from all requested Polish retailers."""
-        target_slugs = resolve_retailer_slugs(retailers)
-        all_listings = []
-        per_retailer_counts: dict[str, int] = {}
-        retailer_errors: list[str] = []
-
-        for slug in target_slugs:
-            fetcher_cls = RETAILER_FETCHERS.get(slug)
-            if fetcher_cls is None:
-                continue
-            fetcher = fetcher_cls(max_pages=max_pages)
-            items, errors = fetcher.fetch_all(categories=categories, max_pages=max_pages)
-            per_retailer_counts[slug] = len(items)
-            all_listings.extend(items)
-            retailer_errors.extend(errors)
-
-        return all_listings, per_retailer_counts, retailer_errors
+        """Fetch raw PC part listings concurrently across Polish retailers (asyncio + aiohttp)."""
+        return asyncio.run(
+            self.fetch_from_retailers_async(
+                retailers=retailers,
+                categories=categories,
+                max_pages=max_pages,
+            )
+        )
 
     def enrich_parts_from_product_pages(
         self,
@@ -303,7 +443,7 @@ class PartsFetchAgent(BaseAgent):
         categories: list[str] | None = None,
         detail_limit: int | None = None,
     ) -> tuple[int, int, list[str]]:
-        """Visit individual retailer product pages to extract presentation images, ratings, and full specs.
+        """Concurrently visit individual product detail pages via aiohttp to extract specs, images, and ratings.
 
         Prioritizes x-kom offers first (biggest catalog + cleanest presentation images), then falls
         back to other retailers for parts missing rich specs, high-res images, or ratings.
@@ -327,8 +467,6 @@ class PartsFetchAgent(BaseAgent):
         if categories:
             qs = qs.filter(part__category__in=categories)
 
-        # Prioritize offers whose Part needs a better image (non-x-kom or low-res), lacks ratings,
-        # or has sparse specs (< 4 spec keys), always ordering x-kom offers first!
         candidates: list[tuple[tuple[int, int, int, int], PartOffer]] = []
         for offer in qs:
             part = offer.part
@@ -353,34 +491,59 @@ class PartsFetchAgent(BaseAgent):
 
         candidates.sort(key=lambda pair: pair[0])
 
-        fetchers_cache: dict[str, Any] = {}
-        pages_fetched = 0
-        parts_enriched = 0
-        errors: list[str] = []
+        selected_offers: list[PartOffer] = []
         seen_part_retailer: set[tuple[int, str]] = set()
-
         for _, offer in candidates[:limit]:
             slug = offer.retailer.slug
             key = (offer.part_id, slug)
-            if key in seen_part_retailer:
+            if key in seen_part_retailer or slug not in RETAILER_FETCHERS:
                 continue
             seen_part_retailer.add(key)
+            selected_offers.append(offer)
 
-            fetcher = fetchers_cache.get(slug)
-            if fetcher is None:
-                fetcher_cls = RETAILER_FETCHERS.get(slug)
-                if fetcher_cls is None:
-                    continue
-                fetcher = fetcher_cls()
-                fetchers_cache[slug] = fetcher
+        if not selected_offers:
+            return 0, 0, []
 
-            details, err = fetcher.fetch_product_details(offer.product_url)
+        timeout_seconds = int(getattr(settings, "PARTS_FETCH_REQUEST_TIMEOUT", 20))
+        max_concurrency = int(getattr(settings, "PARTS_FETCH_MAX_CONCURRENCY", 4))
+
+        async def _fetch_all_details() -> list[tuple[PartOffer, Any, str | None]]:
+            fetchers_cache: dict[str, Any] = {}
+            semaphores: dict[str, asyncio.Semaphore] = {}
+
+            async with aiohttp.ClientSession(
+                headers=DEFAULT_HEADERS,
+                timeout=aiohttp.ClientTimeout(total=timeout_seconds),
+            ) as session:
+
+                async def _fetch_one(offer: PartOffer) -> tuple[PartOffer, Any, str | None]:
+                    slug = offer.retailer.slug
+                    fetcher = fetchers_cache.get(slug)
+                    if fetcher is None:
+                        fetcher = RETAILER_FETCHERS[slug]()
+                        fetchers_cache[slug] = fetcher
+                    sem = semaphores.setdefault(slug, asyncio.Semaphore(max(1, max_concurrency)))
+                    async with sem:
+                        details, err = await fetcher.fetch_product_details_async(
+                            offer.product_url, session=session
+                        )
+                        if fetcher.request_delay > 0:
+                            await asyncio.sleep(fetcher.request_delay)
+                        return offer, details, err
+
+                return list(await asyncio.gather(*(_fetch_one(offer) for offer in selected_offers)))
+
+        fetched_results = asyncio.run(_fetch_all_details())
+
+        pages_fetched = 0
+        parts_enriched = 0
+        errors: list[str] = []
+        for offer, details, err in fetched_results:
             pages_fetched += 1
             if err:
                 errors.append(err)
-            elif details is not None:
-                if apply_product_details(offer.part, offer, details):
-                    parts_enriched += 1
+            elif details is not None and apply_product_details(offer.part, offer, details):
+                parts_enriched += 1
 
         return pages_fetched, parts_enriched, errors
 
@@ -866,57 +1029,140 @@ class NotificationAgent(BaseAgent):
         return sent, summary, {"sent": sent, "steps": len(trace)}
 
 
+class CalculatorProposalSchema(BaseModel):
+    """Validated JSON response returned by CalculatorAgent."""
+
+    selected_offer_ids: list[int] = Field(default_factory=list)
+    rationale: str = Field(default="")
+
+
 class CalculatorAgent(BaseAgent):
     """AI agent that queries live DB parts/offers and designs an optimal compatible PC build."""
 
     agent_name = AgentRun.AgentName.CALCULATOR
+    max_steps = 6
     temperature = 0.2
     system_prompt = (
         "You are BuildBoard's AI PC Build Calculator Agent. "
-        "Use your tools to inspect the available in-stock PC parts, prices in PLN, specs, TDP, "
-        "and benchmark scores in the database. Design the single best compatible build for the "
-        "user's budget, use case, and preferences: allocate roughly 50-60% of budget to CPU+GPU "
-        "on GPU builds (scaling with budget), never overspend on motherboard over RAM, verify "
-        "socket/memory/PSU compatibility, and stay within or close to budget. "
-        "When ready, return strictly JSON (no markdown): "
-        '{"selected_offer_ids": [int, ...], "rationale": "concise explanation of choices and compatibility"}.'
+        "Fetch candidate in-stock parts from `get_available_catalog` in a single parallel batch "
+        "(one call per category with realistic `max_price_pln` bounds for the user's budget), "
+        "then immediately output your final build — do NOT loop repeatedly. "
+        "Rules:\n"
+        "1. STRICT BUDGET: Sum every selected part's exact `price_pln` carefully step-by-step "
+        "and keep the total strictly <= `budget_pln` (aim for 92-100% of budget, NEVER exceed it).\n"
+        "2. BALANCE: Allocate ~50-60% of budget to CPU+GPU on GPU builds (scaling with budget) "
+        "and never spend more on the motherboard than on RAM.\n"
+        "3. COMPATIBILITY: Verify matching CPU/motherboard socket, DDR4 vs DDR5 memory type, "
+        "case form factor, and adequate PSU wattage.\n"
+        "4. RATIONALE: Explain the part choices, balance, and compatibility concisely. "
+        "Do NOT write a summed total price in `rationale` (the UI displays the exact live database total separately).\n"
+        "Return strictly valid JSON (no markdown fences): "
+        '{"selected_offer_ids": [int, ...], "rationale": "concise explanation"}.'
     )
 
-    def _tool_get_available_catalog(self, category: str | None = None, max_price_pln: float | None = None) -> list[dict[str, Any]]:
+    COMPACT_SPEC_KEYS = {
+        "socket",
+        "cores",
+        "threads",
+        "clock_ghz",
+        "boost_clock_ghz",
+        "cache_mb",
+        "vram_gb",
+        "memory_type",
+        "memory_bus_bit",
+        "capacity_gb",
+        "modules",
+        "speed_mhz",
+        "cas_latency",
+        "read_speed_mb_s",
+        "write_speed_mb_s",
+        "interface",
+        "chipset",
+        "form_factor",
+        "wattage",
+        "efficiency",
+        "modular",
+        "cooling_type",
+        "radiator_mm",
+        "length_mm",
+        "max_gpu_length_mm",
+    }
+
+    @classmethod
+    def _compact_offer(cls, o: PartOffer) -> dict[str, Any]:
+        compact_specs = {
+            k: v
+            for k, v in (o.part.specs or {}).items()
+            if k in cls.COMPACT_SPEC_KEYS and v is not None and v != ""
+        }
+        entry: dict[str, Any] = {
+            "offer_id": o.id,
+            "category": o.part.category,
+            "name": f"{o.part.manufacturer} {o.part.name}".strip(),
+            "price_pln": float(o.price_pln),
+            "retailer": o.retailer.name,
+        }
+        if o.part.benchmark_score:
+            entry["benchmark_score"] = o.part.benchmark_score
+        if o.part.tdp_watts is not None:
+            entry["tdp_watts"] = o.part.tdp_watts
+        if o.part.retailer_rating is not None:
+            entry["rating"] = o.part.retailer_rating
+        if compact_specs:
+            entry["specs"] = compact_specs
+        return entry
+
+    @staticmethod
+    def _sample_across_price_tiers(offers: list[PartOffer], limit: int) -> list[PartOffer]:
+        """Deduplicate to cheapest offer per part and sample evenly across price tiers."""
+        cheapest_by_part: dict[int, PartOffer] = {}
+        for o in offers:
+            prev = cheapest_by_part.get(o.part_id)
+            if prev is None or o.price_pln < prev.price_pln:
+                cheapest_by_part[o.part_id] = o
+        ordered = sorted(cheapest_by_part.values(), key=lambda o: (o.price_pln, -o.part.benchmark_score))
+        if len(ordered) <= limit:
+            return ordered
+        step = (len(ordered) - 1) / (limit - 1)
+        return [ordered[round(i * step)] for i in range(limit)]
+
+    def _tool_get_available_catalog(
+        self,
+        category: str | None = None,
+        min_price_pln: float | None = None,
+        max_price_pln: float | None = None,
+    ) -> list[dict[str, Any]]:
         qs = PartOffer.objects.filter(in_stock=True).select_related("part", "retailer")
-        if category:
-            qs = qs.filter(part__category=category)
+        if min_price_pln is not None:
+            qs = qs.filter(price_pln__gte=Decimal(str(min_price_pln)))
         if max_price_pln is not None:
             qs = qs.filter(price_pln__lte=Decimal(str(max_price_pln)))
-        offers = qs.order_by("part__category", "-part__benchmark_score", "price_pln")[:60]
-        return [
-            {
-                "offer_id": o.id,
-                "category": o.part.category,
-                "name": f"{o.part.manufacturer} {o.part.name}",
-                "price_pln": float(o.price_pln),
-                "benchmark_score": o.part.benchmark_score,
-                "benchmarks": o.part.benchmarks,
-                "retailer_rating": o.part.retailer_rating,
-                "retailer_rating_count": o.part.retailer_rating_count,
-                "tdp_watts": o.part.tdp_watts,
-                "specs": o.part.specs,
-                "retailer": o.retailer.name,
-            }
-            for o in offers
-        ]
+
+        if category:
+            raw_offers = list(qs.filter(part__category=category).order_by("price_pln")[:200])
+            offers = self._sample_across_price_tiers(raw_offers, limit=25)
+        else:
+            offers = []
+            for cat_value, _ in Part.Category.choices:
+                if cat_value == Part.Category.OTHER:
+                    continue
+                cat_raw = list(qs.filter(part__category=cat_value).order_by("price_pln")[:150])
+                offers.extend(self._sample_across_price_tiers(cat_raw, limit=10))
+
+        return [self._compact_offer(o) for o in offers]
 
     def get_tools(self) -> dict[str, tuple[types.FunctionDeclaration, Callable[..., Any]]]:
         return {
             "get_available_catalog": (
                 _tool_schema(
                     "get_available_catalog",
-                    "Query in-stock PC part offers from the BuildBoard database, optionally filtered by category and max price in PLN.",
+                    "Query compact in-stock PC part offers from the BuildBoard database, optionally filtered by category and min/max price in PLN.",
                     {
                         "category": {
                             "type": "string",
                             "enum": [c[0] for c in Part.Category.choices],
                         },
+                        "min_price_pln": {"type": "number"},
                         "max_price_pln": {"type": "number"},
                     },
                 ),
@@ -924,29 +1170,42 @@ class CalculatorAgent(BaseAgent):
             ),
         }
 
-    def propose(
+    def _build_proposal_prompt(
         self,
         *,
         budget_pln: Decimal,
-        use_case: str = "gaming",
-        priorities: dict | None = None,
-    ) -> dict[str, Any]:
-        """Run the AI Calculator Agent and resolve its chosen offer_ids against the DB."""
-        raw, trace = self.run_agent_loop(
-            json.dumps(
-                {
-                    "budget_pln": float(budget_pln),
-                    "use_case": use_case,
-                    "priorities": priorities or {},
-                    "instruction": (
-                        "Inspect available in-stock offers using get_available_catalog, then return "
-                        'strictly JSON: {"selected_offer_ids": [int, ...], "rationale": "..."}.'
-                    ),
-                }
-            )
+        use_case: str,
+        priorities: dict | None,
+    ) -> str:
+        return json.dumps(
+            {
+                "budget_pln": float(budget_pln),
+                "use_case": use_case,
+                "priorities": priorities or {},
+                "instruction": (
+                    "Inspect available in-stock offers using get_available_catalog, keep the sum "
+                    "of all selected part prices strictly <= budget_pln, and return strictly JSON: "
+                    '{"selected_offer_ids": [int, ...], "rationale": "..."} without claiming a '
+                    "summed total price in the rationale."
+                ),
+            }
         )
-        ai_result = _parse_json_content(raw)
-        offer_ids = [int(oid) for oid in ai_result.get("selected_offer_ids", [])]
+
+    def _resolve_proposal(
+        self,
+        raw: str,
+        *,
+        trace: list[dict[str, Any]],
+        thinking_process: str,
+        thinking_steps: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        try:
+            parsed = CalculatorProposalSchema.model_validate(_parse_json_content(raw))
+        except Exception as exc:
+            raise LLMRequestError(f"Calculator AI returned invalid proposal JSON: {exc}") from exc
+
+        # Preserve order while deduplicating offer IDs
+        offer_ids = list(dict.fromkeys(parsed.selected_offer_ids))
         offers_by_id = {
             o.id: o
             for o in PartOffer.objects.filter(id__in=offer_ids, in_stock=True).select_related(
@@ -984,9 +1243,69 @@ class CalculatorAgent(BaseAgent):
             "proposed_parts": selected,
             "total_price_pln": total_price,
             "estimated_benchmark_score": round(total_benchmark, 2),
-            "rationale": str(ai_result.get("rationale") or "").strip(),
+            "rationale": parsed.rationale.strip(),
+            "thinking_process": thinking_process,
+            "thinking_steps": thinking_steps,
             "steps": len(trace),
         }
+
+    def propose(
+        self,
+        *,
+        budget_pln: Decimal,
+        use_case: str = "gaming",
+        priorities: dict | None = None,
+    ) -> dict[str, Any]:
+        """Run the AI Calculator Agent and resolve its chosen offer_ids against the DB."""
+        include_thoughts = bool(getattr(settings, "GEMINI_CALCULATOR_INCLUDE_THOUGHTS", True))
+        thinking_level = getattr(settings, "GEMINI_CALCULATOR_THINKING_LEVEL", "") or None
+        raw, trace = self.run_agent_loop(
+            self._build_proposal_prompt(
+                budget_pln=budget_pln,
+                use_case=use_case,
+                priorities=priorities,
+            ),
+            include_thoughts=include_thoughts,
+            thinking_level=thinking_level,
+        )
+        return self._resolve_proposal(
+            raw,
+            trace=trace,
+            thinking_process=self.last_thoughts,
+            thinking_steps=self.last_thinking_steps,
+        )
+
+    def propose_stream(
+        self,
+        *,
+        budget_pln: Decimal,
+        use_case: str = "gaming",
+        priorities: dict | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        """Stream live Gemini thoughts & tool steps, then emit the resolved `proposal` event."""
+        include_thoughts = bool(getattr(settings, "GEMINI_CALCULATOR_INCLUDE_THOUGHTS", True))
+        thinking_level = getattr(settings, "GEMINI_CALCULATOR_THINKING_LEVEL", "") or None
+        prompt = self._build_proposal_prompt(
+            budget_pln=budget_pln,
+            use_case=use_case,
+            priorities=priorities,
+        )
+        for event in self.iter_agent_loop(
+            prompt,
+            include_thoughts=include_thoughts,
+            thinking_level=thinking_level,
+            stream=True,
+        ):
+            if event["type"] == "final":
+                proposal = self._resolve_proposal(
+                    event["text"],
+                    trace=event["trace"],
+                    thinking_process=event["thinking_process"],
+                    thinking_steps=event["thinking_steps"],
+                )
+                yield {"type": "proposal", "proposal": proposal}
+            else:
+                yield event
 
     def execute(self, **kwargs) -> tuple[int, str, dict]:
         budget_pln = Decimal(str(kwargs.get("budget_pln", "5000.00")))

@@ -159,7 +159,19 @@ CORS_ALLOW_CREDENTIALS = True
 
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "") or os.environ.get("GOOGLE_API_KEY", "")
 GEMINI_DEFAULT_MODEL = os.environ.get("GEMINI_DEFAULT_MODEL", "gemini-3.8-flash")
-GEMINI_TIMEOUT_SECONDS = int(os.environ.get("GEMINI_TIMEOUT_SECONDS", "30"))
+GEMINI_TIMEOUT_SECONDS = int(os.environ.get("GEMINI_TIMEOUT_SECONDS", "90"))
+GEMINI_CALCULATOR_TIMEOUT_SECONDS = int(
+    os.environ.get("GEMINI_CALCULATOR_TIMEOUT_SECONDS", "180")
+)
+GEMINI_TIMEOUTS = {
+    "calculator": GEMINI_CALCULATOR_TIMEOUT_SECONDS,
+}
+GEMINI_CALCULATOR_INCLUDE_THOUGHTS = (
+    os.environ.get("GEMINI_CALCULATOR_INCLUDE_THOUGHTS", "True").lower() == "true"
+)
+GEMINI_CALCULATOR_THINKING_LEVEL = (
+    os.environ.get("GEMINI_CALCULATOR_THINKING_LEVEL", "LOW").strip().upper()
+)
 
 # Per-agent model selection tailored to latency, cost, and reasoning requirements:
 # - gemini-3.5-flash-lite: ultra-fast, low-cost classification & simple tool calls
@@ -169,6 +181,7 @@ GEMINI_MODELS = {
     "filtration": os.environ.get("GEMINI_MODEL_FILTRATION", "gemini-3.5-flash-lite"),
     "notification": os.environ.get("GEMINI_MODEL_NOTIFICATION", "gemini-3.5-flash-lite"),
     "reflink": os.environ.get("GEMINI_MODEL_REFLINK", "gemini-3.5-flash-lite"),
+    "parts_normalize": os.environ.get("GEMINI_MODEL_PARTS_NORMALIZE", "gemini-3.5-flash-lite"),
     "parts_dedup": os.environ.get("GEMINI_MODEL_PARTS_DEDUP", "gemini-3.5-flash-lite"),
     "parts_fetch": os.environ.get("GEMINI_MODEL_PARTS_FETCH", "gemini-3.8-flash"),
     "moderation": os.environ.get("GEMINI_MODEL_MODERATION", "gemini-3.8-flash"),
@@ -185,6 +198,7 @@ PARTS_FETCH_MAX_PAGES = int(os.environ.get("PARTS_FETCH_MAX_PAGES", "2"))
 PARTS_FETCH_REQUEST_TIMEOUT = int(os.environ.get("PARTS_FETCH_REQUEST_TIMEOUT", "20"))
 PARTS_FETCH_REQUEST_DELAY = float(os.environ.get("PARTS_FETCH_REQUEST_DELAY", "0.5"))
 PARTS_FETCH_LOCK_FILE = os.environ.get("PARTS_FETCH_LOCK_FILE", "/tmp/buildboard_parts_fetch.lock")
+PARTS_FETCH_LLM_NORMALIZE = os.environ.get("PARTS_FETCH_LLM_NORMALIZE", "True").lower() == "true"
 PARTS_FETCH_LLM_DEDUP = os.environ.get("PARTS_FETCH_LLM_DEDUP", "True").lower() == "true"
 PARTS_FETCH_DETAILS = os.environ.get("PARTS_FETCH_DETAILS", "True").lower() == "true"
 PARTS_FETCH_DETAIL_LIMIT = int(os.environ.get("PARTS_FETCH_DETAIL_LIMIT", "40"))
@@ -195,3 +209,4 @@ PARTS_BENCHMARK_CACHE_FILE = os.environ.get(
 PARTS_FETCH_GENERATE_SUMMARIES = (
     os.environ.get("PARTS_FETCH_GENERATE_SUMMARIES", "False").lower() == "true"
 )
+PARTS_FETCH_MAX_CONCURRENCY = int(os.environ.get("PARTS_FETCH_MAX_CONCURRENCY", "4"))

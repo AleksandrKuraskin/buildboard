@@ -30,5 +30,7 @@ class CalculatorRequestSerializer(serializers.ModelSerializer):
             "total_price_pln",
             "estimated_benchmark_score",
             "rationale",
+            "thinking_process",
+            "thinking_steps",
             "created_at",
         ]
