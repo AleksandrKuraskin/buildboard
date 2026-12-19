@@ -33,7 +33,7 @@ class Command(BaseCommand):
             "--retailers",
             nargs="+",
             default=None,
-            help="(parts_fetch) Limit fetch to specific retailers (e.g. xkom morele rtvagd mediamarkt mediaexpert).",
+            help="(parts_fetch) Limit fetch to specific retailers (e.g. xkom morele mediamarkt).",
         )
         parser.add_argument(
             "--categories",

@@ -495,6 +495,12 @@ class BenchmarkEnricher:
                 if parsed:
                     feeds[key] = parsed
                     loaded.append(key)
+            except requests.HTTPError as exc:
+                msg = f"Benchmark feed {key} failed: {exc}"
+                logger.warning(msg)
+                errors.append(msg)
+                if exc.response is not None and exc.response.status_code == 403:
+                    break
             except (requests.RequestException, ValueError) as exc:
                 msg = f"Benchmark feed {key} failed: {exc}"
                 logger.warning(msg)
