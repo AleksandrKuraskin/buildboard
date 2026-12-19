@@ -51,7 +51,7 @@ import { EmptyStateComponent } from '../../shared/components/empty-state/empty-s
             @for (n of notifications(); track n.id) {
               <div
                 class="p-4 flex items-start justify-between gap-4 transition-colors"
-                [class.bg-blue-50/40]="!n.is_read"
+                [class.bg-blue-50]="!n.is_read"
               >
                 <div>
                   <div class="flex items-center gap-2 mb-1">
