@@ -1,0 +1,38 @@
+in accounts services function, dont choose between tokens and pln. Instead you can track both and let user choose which option
+  he wants to display in frontend (I will implement it myself, just change the serialization). Then in notify_user you can notify
+  it as "You earned X tokens (y.yy PLN)".
+  2. I look at benchmarks.py file and it seems like you are trying to match given part with corresponding benchmark for this exact
+  model, yet you are doing it by striping retailor part description to match its model. I am not sure how you did the agentic
+  integration in normalization to group parts by retailors but if its done using ai agent, cant we just extract model name on the
+  fly? Also I believe on the retailors website there is always an info about what model is given part and right now it seems that
+  you are trying to extract that data strictly from the title. I see you did a lot of cheating in the benchmarks file, like
+  writing constant values for other parts, that are not cpu and gpu. If you cant find open source benchmarks, let LLM decide,
+  which part is better. I mean if agent has a catalogue of all parts, I believe with access to the internet it can simply decide
+  which part will perform the best. In that case, actually, I believe even the cpu and gpu benchmarks are not mandatory. Its
+  better if they are there, but finding those open-source is a hard task. Based on the benchmarks availability decide whether use
+  those that are avaliable or remove benchmarks.py file completely.
+  3. for deduplicator we could try doing something like grouping parts if they are the same and the only difference is for example
+  memory capacity for ram or drives. I believe it would be hard to implement because it would require some serialization based on
+  llm output. Right now I see that you are providing a list of some tokens and perform regex matching for names which for me is,
+  as always, a very prone to errors solution. I believe better way would be providing agent with new item and the current state of
+  the database (which I believe will burn lots of tokens unless you have a way to optimize it) and letting it decide how to save
+  this new file in the database with its output serialization. You can suggest any other solutions that might be more optimal to
+  achieve given requirements.
+  4. in normalizer, again you are trying to predict all the possibilities of parts names. Its not possible, you cant possibly
+  match for every name convention. Instead - I beg you - use LLM model to extract all the data and serialize it to an object. I am
+  completely sure: even giving raw html page or api output to llm, it will be able to properly identify all the data and return it
+  as a dict. Thats what I need instead of guessing using regex. Exact same problem persists in retailers.py. Dont xkom and other
+  retailers provide a publically accessible api to extract data from? Even if they dont, extracting data from a page using llm is
+  much easier than trying to locate some bullshit regex on the page and using the same regex matchings just to ensure some edge
+  cases instead of doing it properly. OMG, are you building dom tree by manually parsing the html instead of using beautiful
+  soup??? You are insane - good job filling my project with garbage code. Yea, the whole retailers.py file is just garbage written
+  on top of previous garbage. Rewrite it to use either llm to read html/dom structure from bs4 or Parse it manually by locating
+  elements in dom directly using soup.find_element_by... etc. if you dont want to use llm. The worst thing you can do is use regex
+  for everything.
+  5. I am not sure about running scheduler using manage.py command. It adds unnecessery complexity as the scheduler and its
+  related actions are a separate part of a project. I'd rather have a separate script running that instead of wrapping it around
+  manage.py
+  6. Looking at services.py in agents I see you duplicate code a lot. Why do we have polish retailers in retailers file and in
+  services file? I think partsfetchagent doesnt have to enrich parts with ai summary. What is it for?
+  7. in forum services you again try to match slurs to regex. What if I type nigger? or fuckk? or kill yourself? I dont see it in
+  the regex. If your argument is "moderation agent will get rid of those", then why do we have those in the first place.
